@@ -38,7 +38,7 @@ import { ensureModelsDownloaded } from "./model-downloader";
 import { initOCR, parseSearchLists, parseKeywordBlocks, performOCR, KeywordBlock } from "./ocr";
 import { loadConfig, PROJECT_ROOT } from "./config";
 import { appendAnalysisLog, summarizeAnalysisError } from "./analysis-log";
-import { JobImageCache, TimedImageResultCache } from "./job-image-cache";
+import { CacheWindow, JobImageCache, TimedImageResultCache } from "./job-image-cache";
 
 const execFileAsync = promisify(execFile);
 const gzip = promisify(gzipCallback);
@@ -106,6 +106,10 @@ function isAllowedImageUrl(raw: string): boolean {
 }
 
 interface Job {
+  analysisOnly?: boolean;
+  forceAnalysis?: boolean;
+  mediaCacheKeys?: string[];
+  cacheWindows?: Record<string, CacheWindow>;
   jobId: string;
   kind?: "ocr" | "image";
   names?: string[];
@@ -266,11 +270,16 @@ async function verifyBroker(): Promise<void> {
 async function claimJob(): Promise<Job | null> {
   // Let the broker order all eligible work by post time instead of alternating kinds.
   // Claim only one job so leases do not expire while waiting behind local work.
+  const cacheKeys = [...ocrResultCache.probeKeys(64), ...visionResultCache.probeKeys(64)];
   const data = await brokerFetch("/claim", {
     method: "POST",
-    body: JSON.stringify({ max: 1, workerId: WORKER_ID, kinds: FULL_MODE ? ["ocr", "image"] : ["ocr"] }),
+    body: JSON.stringify({ max: 1, workerId: WORKER_ID, cacheKeys, kinds: FULL_MODE ? ["ocr", "image"] : ["ocr"] }),
   });
   const jobs: Job[] = Array.isArray(data?.jobs) ? data.jobs : [];
+  const windows = data?.cacheWindows || {};
+  ocrResultCache.sync(windows);
+  visionResultCache.sync(windows);
+  if (jobs[0]) jobs[0].cacheWindows = windows;
   return jobs[0] || null;
 }
 
@@ -440,7 +449,8 @@ async function runJob(job: Job, attemptId: string) {
     }
 
     const started = Date.now();
-    const cached = ocrResultCache.get(url, analysisKey);
+    const brokerKey = job.mediaCacheKeys?.[imageIndex];
+    const cached = !job.analysisOnly && !job.forceAnalysis ? ocrResultCache.get(url, analysisKey) : undefined;
     let result = cached?.result;
     let imageSha256 = cached?.imageSha256;
     let bytes = cached?.bytes;
@@ -461,7 +471,8 @@ async function runJob(job: Job, attemptId: string) {
         appendAnalysisLog({ event: "image_result", ...imageRef, status: "ocr_failed", imageSha256, error: e.message });
         throw e;
       }
-      ocrResultCache.set(url, analysisKey, result, imageSha256, bytes);
+      if (!job.analysisOnly) ocrResultCache.set(url, analysisKey, result, imageSha256, bytes, brokerKey,
+        brokerKey ? job.cacheWindows?.[brokerKey] : undefined);
     }
     if (!result) throw new Error("OCR result missing after cache lookup");
     fetched++;
@@ -519,7 +530,8 @@ async function runVisionJob(job: Job, attemptId: string) {
       continue;
     }
     const started = Date.now();
-    const cached = visionResultCache.get(url, analysisKey);
+    const brokerKey = job.mediaCacheKeys?.[imageIndex];
+    const cached = !job.analysisOnly && !job.forceAnalysis ? visionResultCache.get(url, analysisKey) : undefined;
     let result = cached?.result;
     let imageSha256 = cached?.imageSha256;
     let bytes = cached?.bytes;
@@ -542,7 +554,8 @@ async function runVisionJob(job: Job, attemptId: string) {
         appendAnalysisLog({ event: "image_result", ...imageRef, status: "analysis_failed", imageSha256, error: summarizeAnalysisError(e) });
         throw e;
       }
-      visionResultCache.set(url, analysisKey, result, imageSha256, bytes);
+      if (!job.analysisOnly) visionResultCache.set(url, analysisKey, result, imageSha256, bytes, brokerKey,
+        brokerKey ? job.cacheWindows?.[brokerKey] : undefined);
     }
     if (!result) throw new Error("Image result missing after cache lookup");
     fetched++;
