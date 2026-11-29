@@ -82,7 +82,7 @@ the server or workers so the native SQLite, ONNX and image-processing packages m
 Models (~1.04 GiB) download automatically on first run.
 `server.bat` starts the full broker worker (OCR, faces, characters and costumes); `server_local.bat` selects the local broker at 127.0.0.1:3100. Use `server-ocr.bat` / `server-ocr_local.bat` for OCR only. All workers use the same broker and `OCR_BROKER_SECRET` as VoiceAnalyzer, and open no incoming port. The extension sends its shared target-name list; names exactly match registered data folders. Run the existing registration commands after adding reference images. The manual HTTP API remains available via `npm run server`.
 Run `server_status.bat` to open a separate live status window for the already running worker. It reads the latest local audit log every 10 seconds and shows the worker PID, process state, last action and its age without restarting or claiming jobs. `npm run worker:status` does the same from a terminal.
-If a target name exists in both a character and costume gallery, plain `上原歩夢` requires an identity hit for `found`; costume hits still appear in typed `matches`. Add `costume:上原歩夢` to the extension's media-analysis names to request the outfit independently. The worker returns that exact target string in `found` for a costume hit. `character:<name>` and `face:<name>` select one gallery kind explicitly. Costume matches require both a gallery similarity score and evidence of a distinctive clothing tag from a reference image; this rejects the similar but different outfits in the labeled samples while retaining the tested school-uniform matches.
+If a target name exists in both a character and costume gallery, plain `Character A` requires an identity hit for `found`; costume hits still appear in typed `matches`. Add `costume:Character A` to the extension's media-analysis names to request the outfit independently. The worker returns that exact target string in `found` for a costume hit. `character:<name>` and `face:<name>` select one gallery kind explicitly. Costume matches require both a gallery similarity score and evidence of a distinctive clothing tag from a reference image; this rejects the similar but different outfits in the labeled samples while retaining the tested school-uniform matches.
 
 ### Labeled OCR samples
 
@@ -187,7 +187,7 @@ The response below illustrates the fields; the scores and names are placeholders
 
 ```json
 {
-  "similarityThreshold": { "face": 0.5, "faceWeak": 0.28, "faceWeakByName": { "大西亜玖璃": 0.49, "楡井希実": 0.32 }, "facePose": 0.5, "faceVerify": 0.575, "faceVerifyPose": 0.52, "faceVerifyBelow": 0.6, "character": 0.85, "costume": 0.52 },
+  "similarityThreshold": { "face": 0.5, "faceWeak": 0.28, "faceWeakByName": { "Performer A": 0.49, "Performer B": 0.32 }, "facePose": 0.5, "faceVerify": 0.575, "faceVerifyPose": 0.52, "faceVerifyBelow": 0.6, "character": 0.85, "costume": 0.52 },
   "margin":              { "face": 0.06, "facePose": 0.3, "character": 0.04, "costume": 0.05 },
   "ocr":                 { "scoreThreshold": 0.5, "detScales": [960, 1600] },
   "wdTagger":            { "characterTagThreshold": 0.6 },
@@ -200,8 +200,8 @@ Thresholds are **not comparable across tasks** - each model has its own cosine d
 like 0.8, reasonable for CCIP, rejects every genuine ArcFace match.
 
 Faces are reported in two bands so that lower-scoring captures can be reviewed without being accepted
-as confirmed identities. `faceWeakByName` overrides the weak reporting floor for known identities;
-other names use `faceWeak`. An ArcFace hit from `face` (0.5) up to `faceVerifyBelow` (0.6) must also
+as confirmed identities. `faceWeakByName` maps actual gallery names to their weak reporting floors. The example uses `Performer A` and `Performer B` as placeholders.
+Names without an override use `faceWeak`. An ArcFace hit from `face` (0.5) up to `faceVerifyBelow` (0.6) must also
 score at least `faceVerify` (0.575) against the approved photos encoded by GlintR100, and that
 model must also rank the same person first among registered names.
 For extreme poses, the second threshold is `faceVerifyPose` (0.52), alongside the stricter primary
@@ -290,4 +290,4 @@ Git tracks the code, `config.json`, `searchStrings.tsv`, and the sample label do
 
 Image/voice jobs share the OCR broker port. Additional jobs expire after one hour on queue I/O (no periodic cleanup timer); OCR retains its 24-hour lifetime. Stopped/OCR-only analyzers do not automatically switch mode or call OpenAI for these jobs.
 
-확장이 보내는 OCR `blocks`에는 키워드별 제외어도 포함된다. 각 이미지에서 제외어가 검출되면 그 키워드만 비매칭 처리하며 다른 키워드와 다른 이미지의 유효 매칭은 유지한다. 제외 사유와 점수는 `log/`의 이미지 결과에 기록된다. 이 프로토콜 변경은 확장·공통 브로커·ImageAnalyzer를 함께 갱신해 적용한다.
+The extension sends exclusions for each keyword in OCR `blocks`. An exclusion suppresses that keyword for the current image. Other keywords and matches on other images remain eligible. Per-image results in `log/` record the reason and score. The extension, shared broker, and ImageAnalyzer must all support the `blocks` format.
