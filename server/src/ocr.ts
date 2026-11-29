@@ -179,7 +179,7 @@ for (const group of CONFUSION_GROUPS) {
  * 지수로 늘어난다. 격자 스코어링에서 위치마다 대체 문자들의 최대 확률을 쓰면 같은 효과를
  * 선형 비용으로 얻는다.
  */
-function alternativesFor(ch: string): string[] {
+function alternativesFor(ch: string, caseSensitive: boolean): string[] {
   const alts = new Set<string>([ch]);
 
   const code = ch.charCodeAt(0);
@@ -188,6 +188,8 @@ function alternativesFor(ch: string): string[] {
   if (code >= 0xff01 && code <= 0xff5e) alts.add(String.fromCharCode(code - 0xfee0)); // 전각 → 반각
   if (code >= 0x21 && code <= 0x7e) alts.add(String.fromCharCode(code + 0xfee0)); // 반각 → 전각
 
+  // Exclusions retain the printed letter case, including full-width Latin forms.
+  if (caseSensitive && ch.toUpperCase() !== ch.toLowerCase()) return [...alts];
   if (/[a-z]/.test(ch)) alts.add(ch.toUpperCase());
   if (/[A-Z]/.test(ch)) alts.add(ch.toLowerCase());
 
@@ -807,13 +809,13 @@ function ctcKeywordScore(lat: Lattice, classIds: number[][]): { score: number; e
  * 검색어를 위치별 클래스 인덱스 집합으로 바꾼다. 어느 위치든 사전에 표현 가능한 문자가
  * 하나도 없으면 이 모델로는 그 검색어를 채점할 수 없다.
  */
-function toClassIdSets(text: string, model: RecModel): number[][] | null {
+function toClassIdSets(text: string, model: RecModel, caseSensitive = false): number[][] | null {
   const sets: number[][] = [];
   for (const ch of text) {
     const ids: number[] = [];
     const primary = model.charIndex.get(ch);
     if (primary !== undefined) ids.push(primary);
-    for (const alt of alternativesFor(ch)) {
+    for (const alt of alternativesFor(ch, caseSensitive)) {
       const id = model.charIndex.get(alt);
       if (id !== undefined && !ids.includes(id)) ids.push(id);
     }
@@ -886,15 +888,18 @@ export interface OcrResult {
 }
 
 /** Apply positive AND / negative OR independently to each keyword in one image. */
-export function evaluateSearchLists(searchLists: SearchList[], scorePart: (part: string) => number, threshold: number) {
-  const scores = new Map<string, number>();
-  const score = (text: string): OcrPartScore => {
-    if (!scores.has(text)) scores.set(text, scorePart(text));
-    return { text, score: scores.get(text)! };
+export function evaluateSearchLists(searchLists: SearchList[], scorePart: (part: string, caseSensitive: boolean) => number, threshold: number) {
+  const scorer = (caseSensitive: boolean) => {
+    const scores = new Map<string, number>();
+    return (text: string): OcrPartScore => {
+      if (!scores.has(text)) scores.set(text, scorePart(text, caseSensitive));
+      return { text, score: scores.get(text)! };
+    };
   };
+  const positive = scorer(false), exclusion = scorer(true);
   const detail: OcrResult["detail"] = searchLists.map(list => {
-    const parts = list.parts.map(score);
-    const exclusions = (list.exclusions || []).map(score);
+    const parts = list.parts.map(positive);
+    const exclusions = (list.exclusions || []).map(exclusion);
     const excludedBy = exclusions.filter(part => part.score >= threshold).map(part => part.text);
     const matched = parts.length > 0 && parts.every(part => part.score >= threshold) && excludedBy.length === 0;
     return { list: list.raw, keyword: list.keyword, matched, parts, exclusions, excludedBy };
@@ -991,12 +996,13 @@ export async function performOCR(
   // 파트 하나의 점수 = 표현 가능한 모든 모델 × 모든 격자 × 모든 표기 변형 중 최대값.
   // 짧은 가나에 한해서 같은 스트립의 한 글자 차이 읽기가 더 강하면 그 후보는 보류한다.
   const greedyCache = new Map<string, string>();
-  const scorePart = (part: string): number => {
+  const scorePart = (part: string, caseSensitive: boolean): number => {
     let best = 0;
     const shortKana = isShortKana(part);
     const hits: { kind: RecKind; index: number; score: number; endStep: number }[] = [];
     for (const [kind, perPart] of setsByKind) {
-      const sets = perPart.get(part);
+      const sets = caseSensitive && part.toUpperCase() !== part.toLowerCase()
+        ? toClassIdSets(part, recModels.get(kind)!, true) : perPart.get(part);
       const lattices = latticesByKind.get(kind);
       if (!sets || !lattices) continue;
       for (let index = 0; index < lattices.length; index++) {
