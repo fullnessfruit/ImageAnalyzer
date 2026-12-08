@@ -25,7 +25,9 @@
       "矢野妃菜喜",
       "林鼓子",
       "鈴原希実",
-      "楡井希実"
+      "楡井希実",
+      "新田恵海",
+      "前田佳織里"
     ],
     "characters": [
       "ウィーン・マルガレーテ",
@@ -92,6 +94,10 @@
     "data/characters/上原歩夢/UMq2SVnrtcL8Cl7Q.jpeg": {
       "subject": "上原歩夢",
       "presentation": "피규어 사진"
+    },
+    "data/faces/大西亜玖璃/HYCE9Vta0AAmUaw.jpg": {
+      "subject": "大西亜玖璃",
+      "presentation": "本人の単独ジャケット写真。顔ギャラリー登録用で独立評価から除く。"
     }
   },
   "images": {
@@ -1069,6 +1075,134 @@
       "absentOcr": ["あぐり"],
       "ocr": ["アクリル"],
       "imageNotes": "Raffle_info의 GUILTY GEAR 경품 안내 원본. keyword-absent/あぐり/의 같은 이름 이미지와 바이트가 같다."
+    },
+    "repotama-2129773070999326720-hDlErxSJ.jpg": {
+      "people": [
+        "大西亜玖璃",
+        "伊達さゆり",
+        "新田恵海"
+      ],
+      "faceChecks": ["大西亜玖璃"],
+      "subjectNotes": {
+        "伊達さゆり": "集合写真で横顔が小さく、顔の細部を判別しにくい。"
+      },
+      "imageNotes": "れポたま！の記事カードのX配信原寸（640×427）。被写体は掲載元の gamers_30theve_01.jpg と同じ。"
+    },
+    "gamers_30theve_01.jpg": {
+      "people": [
+        "大西亜玖璃",
+        "伊達さゆり",
+        "新田恵海"
+      ],
+      "faceChecks": ["大西亜玖璃"],
+      "subjectNotes": {
+        "伊達さゆり": "集合写真で横顔が小さく、顔の細部を判別しにくい。"
+      },
+      "imageNotes": "れポたま！掲載元の代表写真（640×427）。同じ写真のXカード版とは独立した評価例に数えない。"
+    },
+    "HY72Bz0aMAAKrb8.jpg": {
+      "people": [
+        "大西亜玖璃",
+        "伊達さゆり",
+        "新田恵海"
+      ],
+      "faceChecks": [
+        "大西亜玖璃"
+      ],
+      "imageNotes": "VOICEスタイル VOL.8 の集合ポスター。"
+    },
+    "HYCE9VtbEAA0H3v.jpg": {
+      "people": [
+        "大西亜玖璃",
+        "伊達さゆり",
+        "新田恵海"
+      ],
+      "faceChecks": [
+        "大西亜玖璃"
+      ],
+      "imageNotes": "ゲーマーズ30周年応援隊の集合ジャケット写真。"
+    },
+    "HYCE9VubsAAAUNT.jpg": {
+      "people": [
+        "伊達さゆり"
+      ],
+      "absentNames": ["大西亜玖璃"]
+    },
+    "HYCE9VubAAACqXi.jpg": {
+      "people": [
+        "新田恵海"
+      ],
+      "absentNames": ["大西亜玖璃"]
+    },
+    "HYIB5nwaYAEd1tJ.jpg": {
+      "people": [
+        "坂倉花",
+        "絵森彩"
+      ],
+      "ocr": [
+        "坂倉花",
+        "絵森彩"
+      ]
+    },
+    "HYIB5nxacAAX6zh.jpg": {
+      "people": [
+        "大西亜玖璃"
+      ],
+      "ocr": [
+        "大西亜玖璃",
+        "あぐぽん"
+      ],
+      "faceChecks": [
+        "大西亜玖璃"
+      ]
+    },
+    "HYIB5n2acAAWjfK.jpg": {
+      "people": [
+        "大西亜玖璃"
+      ],
+      "ocr": [
+        "大西亜玖璃",
+        "あぐぽん"
+      ],
+      "faceChecks": [
+        "大西亜玖璃"
+      ]
+    },
+    "HYIB5nzbIAAjp63.jpg": {
+      "people": [
+        "前田佳織里"
+      ],
+      "ocr": [
+        "前田佳織里"
+      ]
+    },
+    "kokorootoya-2128306575051722752-mmVBHnRH.jpg": {
+      "ocr": [
+        "大西亜玖璃"
+      ],
+      "imageNotes": "心づくし音屋のX記事カード。声優名の印字を確認する画像。"
+    },
+    "HV3GEXZbgAAe2s1.jpg": {
+      "people": [
+        "大西亜玖璃"
+      ],
+      "ocr": [
+        "大西亜玖璃"
+      ],
+      "subjectNotes": {
+        "大西亜玖璃": "四分割の左上・右上・左下・右下に本人の写真が各1枚、計4枚ある。"
+      },
+      "faceChecks": [
+        "大西亜玖璃"
+      ]
+    },
+    "ShamotoHaruka-2128794776707436544-HajqitE0.jpg": {
+      "people": [
+        "大西亜玖璃"
+      ],
+      "subjectNotes": {
+        "大西亜玖璃": "画面の一番右にいる人物。解像度が低く、顔の細部が見えにくい。"
+      }
     }
   },
   "unlabeledImages": [

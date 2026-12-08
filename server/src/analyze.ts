@@ -151,18 +151,15 @@ async function recognizeFaces(
   const raw = await loadRaw(imageBuffer);
   const strong: Match[] = [];
   const weak: Match[] = [];
-  // 확인된 양성은 35px다. 30px 미만은 확대 판정 근거가 없어 제외하고 비용을 제한한다.
-  const MIN_SMALL_FACE_RECHECK_SIZE = 30;
-  const MAX_SMALL_FACE_RECHECK_SIDE = 60;
-  const MIN_SMALL_FACE_RECHECK_CONFIDENCE = 0.75;
-  const MAX_SMALL_FACE_RECHECKS = 8;
-  const smallFaces = faces.filter(det => det.landmarks && det.confidence >= MIN_SMALL_FACE_RECHECK_CONFIDENCE &&
-    Math.min(det.box[2], det.box[3]) >= MIN_SMALL_FACE_RECHECK_SIZE &&
-    Math.max(det.box[2], det.box[3]) <= MAX_SMALL_FACE_RECHECK_SIDE &&
-    (det.box[2] < MIN_FACE_SIZE || det.box[3] < MIN_FACE_SIZE));
-  const retryFaces = new Set(smallFaces.sort((a, b) => b.confidence - a.confidence).slice(0, MAX_SMALL_FACE_RECHECKS));
-  if (smallFaces.length > retryFaces.size) {
-    console.log(`[face-small] retry cap - eligible: ${smallFaces.length}, selected: ${retryFaces.size}`);
+  // Preserve the eight-pass budget and give 30–39px faces their existing priority.
+  const minSide = (det: Detection) => Math.min(det.box[2], det.box[3]);
+  const smallFaces = faces.filter(det => minSide(det) < MIN_FACE_SIZE);
+  const eligible = smallFaces.filter(det => det.landmarks && Math.max(det.box[2], det.box[3]) <= 60 &&
+    (minSide(det) >= 30 ? det.confidence >= 0.75 : minSide(det) >= 24 && det.confidence >= 0.85));
+  eligible.sort((a, b) => Number(minSide(b) >= 30) - Number(minSide(a) >= 30) || b.confidence - a.confidence);
+  const retryFaces = new Set(eligible.slice(0, 8));
+  if (smallFaces.length) {
+    console.log(`[face-small] candidates: ${smallFaces.length}, eligible: ${eligible.length}, selected: ${retryFaces.size}, below24px: ${smallFaces.filter(det => minSide(det) < 24).length}`);
   }
   const weakThresholdFor = (name: string): number => {
     const override = cfg.similarityThreshold.faceWeakByName?.[name];
@@ -206,7 +203,7 @@ async function recognizeFaces(
 
     // R50의 경계 점수는 실제 작은 굿즈 얼굴과 다른 사람의 얼굴이 겹친다.
     // 이 구간의 확정 후보만 독립 학습된 모델로 확인해 운영 중 새 반례 등록을 요구하지 않는다.
-    if (best.score < cfg.similarityThreshold.faceVerifyBelow &&
+    if ((minSide(det) < 30 || best.score < cfg.similarityThreshold.faceVerifyBelow) &&
         (extremePose || best.score >= cfg.similarityThreshold.face)) {
       const secondEmbedding = await extractFaceVerifierEmbedding(aligned);
       if (!secondEmbedding) throw new Error("Face verifier model unavailable");
