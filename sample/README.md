@@ -11,7 +11,7 @@
 | `absentWeakFaces` | Identities that must not appear in `facesWeak`. Use alongside `faceChecks` when the model identifies one face correctly but assigns the same identity to a different face. |
 | `absentNames`, `absentCostumes` | Registered names that must be absent from the broker's `found` result, and registered outfits whose detection is a false positive. The checks are independent even when a character and an outfit share a name. |
 
-Fifteen images use `absent: "allCatalogedSubjects"`. This covers every person and character explicitly listed in `subjectCatalog`, including two people whose names appear only as printed text in the QMa image. It makes no claim about unregistered subjects or other text. The 105 entries in `images` have partial labels. Another 23 photos and contact sheets from the X-post investigation appear in `unlabeledImages` and have no confirmed face or character labels. A missing annotation alone cannot establish absence. The investigation notes are in `x-investigation/gamers-README.md` and `x-investigation/current-README.md`.
+Fifteen images use `absent: "allCatalogedSubjects"`. This covers every person and character explicitly listed in `subjectCatalog`, including two people whose names appear only as printed text in the QMa image. It makes no claim about unregistered subjects or other text. The 118 entries in `images` have partial labels. Another 23 photos and contact sheets from the X-post investigation appear in `unlabeledImages` and have no confirmed face or character labels. A missing annotation alone cannot establish absence. The investigation notes are in `x-investigation/gamers-README.md` and `x-investigation/current-README.md`.
 
 ## Sample provenance
 
@@ -23,7 +23,7 @@ One subdirectory of `keyword-absent/` contains three Onimai merchandise images a
 
 ## Character gallery comparison
 
-The three paths in `trainingMedia` point outside `sample/` to gallery references for Ayumu Uehara. They show a plush toy, a stylized merchandise illustration and a figurine. Other gallery files have no ground-truth claim from this sample manifest.
+Three paths in `trainingMedia` are gallery references for Ayumu Uehara. They show a plush toy, a stylized merchandise illustration and a figurine. The solo jacket photo in `trainingMedia` is a registered face reference and is excluded from independent face evaluation.
 
 The gallery comparison used eight independent sample images and seven explicit negatives. It tested four original illustrations, seven illustrations after additions, and ten references after adding the three other media. Each configuration detected the same seven identifiable views, missed the rear view in `kv01.jpg` and rejected all seven negatives. The highest negative score rose from 0.704 with seven references to 0.737 with ten. The extra media yielded no additional detections on these samples. Their value and false-positive risk require queries showing actual toys, merchandise and figurines.
 
@@ -48,3 +48,5 @@ The gallery comparison used eight independent sample images and seven explicit n
 | `HWADrgobgAA5E55.jpg`, `HWADsFZaAAAlB2I.jpg` | The remaining two images from that post show only Love Live! character illustrations. The photographed performer is absent. |
 
 Run `npm run samples:labels` to validate name references and the image inventory. Run `npm run samples:labeled -- <filename>` to compare predictions for one image with its face and OCR labels. Medium and rear-view annotations describe what the image contains regardless of whether inference succeeds.
+
+The Repotama publisher photo and X article card are two encodings of the same group photograph. Both versions of the Repotama photo require a positive face check. The Shamoto Haruka card has a scene annotation for the rightmost performer, whose 23×29-pixel face remained unrecognized in enlarged crops. The two solo portraits labeled with other people also check that the target performer is absent. The Tobu poster shows the same performer in four panels. KPF and Kokorootoya lettering is labeled separately from people.

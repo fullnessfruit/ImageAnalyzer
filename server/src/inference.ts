@@ -360,7 +360,14 @@ export async function redetectSmallFace(raw: RawImage, original: Detection): Pro
   const side = Math.ceil(Math.max(w, h) * 2.5);
   const cx = x + w / 2;
   const cy = y + h / 2;
-  const rect = cropRectangle([cx - side / 2, cy - side / 2, side, side], raw.width, raw.height);
+  let box: Box = [cx - side / 2, cy - side / 2, side, side];
+  if (Math.min(w, h) < 30) {
+    // Preserve the aspect ratio of tiny faces and all pixels at the crop edges.
+    const left = Math.max(0, Math.floor(x - 0.8 * w));
+    const top = Math.max(0, Math.floor(y - 0.8 * h));
+    box = [left, top, Math.ceil(x + 1.8 * w) - left, Math.ceil(y + 1.8 * h) - top];
+  }
+  const rect = cropRectangle(box, raw.width, raw.height);
   const crop = await sharp(raw.data, { raw: { width: raw.width, height: raw.height, channels: 3 } })
     .extract(rect).raw().toBuffer();
   // sharp는 resize와 extract의 체이닝 순서를 바꿀 수 있으므로 크롭을 먼저 완성한다.
