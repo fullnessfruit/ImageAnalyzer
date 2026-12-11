@@ -1,5 +1,9 @@
 # ImageAnalyzer 프로젝트 코드 문서
 
+The Windows worker launchers build the project and wait directly on the foreground worker executable. When it exits, they log its exit code, then wait 600 seconds before starting the same mode again. The local and scheduled shutdown wrappers reuse that loop. The shutdown timer is registered once. Closing the launcher window stops retries. The npm worker, HTTP server and status commands use the same ten-minute restart interval on Windows and POSIX. The status viewer only monitors the log.
+
+The model-loading npm commands use `scripts/vision-node.cjs`. On Windows it starts the installed Node build from the directory containing the packaged ONNX Runtime DLL. A versioned executable copy is reused and replaced when Node changes. This also covers registration and labeled replay. The status viewer uses the ordinary runtime.
+
 ## Document Editing Principles
 이 문서는 AI가 코드베이스를 이해하고 올바른 코드를 생성하도록 돕기 위한 문서다
 - 코드를 보면 바로 알 수 있는 자명한 내용은 생략
@@ -666,6 +670,7 @@ Performer A의 확정 얼굴은 유지하고 다른 사람에게 붙은 약한 �
   검사 대상 인물의 확정 판정은 기사와 카드에 사용한 같은 사진 두 파일에서만 바뀌었다. `[face-small]` 로그에는 작은 얼굴 수, 기준 통과 수, 실제 재검사 수와 24px 미만 수를 남긴다.
   결과 박스는 원본 좌표로 남기고 `source`에 `arcface-small`을 기록한다. 저해상도 크롭은
   승인 갤러리 후보로 모으지 않는다.
+  12월 11일의 승인 갤러리로 재검사한 등신대 2장, VOICE 스타일 포스터, CD 재킷, 레포타마 카드, VOICEChannel 단체 사진은 모두 大西亜玖璃를 검출했다. 검토 대상 화면 사진 `ShamotoHaruka-2128794776707436544-HajqitE0.jpg`는 가장 오른쪽 얼굴이 원본에서 23×29px이며 검출 신뢰도는 0.531이었다. 2배 재검출과 분할에서 ArcFace 최고 0.131, 별도 3배 얼굴 크롭과 대비·선명도 변형의 최고 0.173으로 확정 기준 0.5에 이르지 않았다. 라벨의 필수 얼굴 검사로 누락을 추적한다.
 - `assertFaceVerifierReady()`: 승인 얼굴이 있다면 모든 이름의 R50·R100 등록 벡터 수가
   같고 얼굴 검출기와 두 인식 모델이 로드됐는지 확인한다. 누락 시 전체 분석 기동을 실패시켜 검증
   없이 오검출을 다시 내는 상태를 막는다. OCR 전용 모드는 얼굴 모델을 사용하지 않는다.

@@ -49,4 +49,5 @@ if "%OCR_BROKER_URL%"=="" set OCR_BROKER_URL=http://ec2-35-78-169-107.ap-northea
 REM Shut down at 25 percent while on battery. Set the variable to 0 to disable.
 if "%OCR_WORKER_BATTERY_SHUTDOWN_PERCENT%"=="" set OCR_WORKER_BATTERY_SHUTDOWN_PERCENT=25
 
-call npm run worker
+call "%~dp0scripts\restart-worker.bat"
+exit /b %errorlevel%

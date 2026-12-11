@@ -8,5 +8,5 @@ REM An inherited OCR-only setting must not silently disable the vision models.
 set "IMAGEANALYZER_OCR_ONLY=0"
 if "%OCR_BROKER_URL%"=="" set "OCR_BROKER_URL=http://ec2-35-78-169-107.ap-northeast-1.compute.amazonaws.com:3100"
 if "%OCR_WORKER_BATTERY_SHUTDOWN_PERCENT%"=="" set "OCR_WORKER_BATTERY_SHUTDOWN_PERCENT=25"
-call npm run worker -- --all
+call "%~dp0scripts\restart-worker.bat" --all
 exit /b %errorlevel%
