@@ -95,6 +95,10 @@
       "subject": "上原歩夢",
       "presentation": "피규어 사진"
     },
+    "data/faces/大西亜玖璃/HZLZ-KsaMAAkQww.jpg": {
+      "subject": "大西亜玖璃",
+      "presentation": "VOICEスタイルの単独ブロマイド。顔ギャラリー登録用。"
+    },
     "data/faces/大西亜玖璃/HYCE9Vta0AAmUaw.jpg": {
       "subject": "大西亜玖璃",
       "presentation": "本人の単独ジャケット写真。顔ギャラリー登録用で独立評価から除く。"
@@ -1195,6 +1199,27 @@
       "faceChecks": [
         "大西亜玖璃"
       ]
+    },
+    "HZLaA4YaMAA1SJx.jpg": {
+      "people": [
+        "大西亜玖璃",
+        "伊達さゆり"
+      ],
+      "subjectNotes": {
+        "大西亜玖璃": "一番左。",
+        "伊達さゆり": "一番右。"
+      },
+      "faceChecks": [
+        "大西亜玖璃"
+      ]
+    },
+    "HZLaA4XaQAAjQ9E.jpg": {
+      "people": [
+        "新田恵海"
+      ],
+      "subjectNotes": {
+        "新田恵海": "一番右。"
+      }
     },
     "ShamotoHaruka-2128794776707436544-HajqitE0.jpg": {
       "people": [
