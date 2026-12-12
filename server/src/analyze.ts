@@ -4,6 +4,7 @@
 
 import path from "path";
 import { getGallery, l2normalize, Kind } from "./db";
+import { checkCancellation } from "./job-cancellation";
 import { performOCR, SearchList, OcrResult } from "./ocr";
 import { matchGallery, scoreEntry } from "./matching";
 import { collectCandidate, CandidateConfig } from "./candidates";
@@ -170,6 +171,7 @@ async function recognizeFaces(
   };
 
   for (const det of faces) {
+    checkCancellation();
     if (!det.landmarks) continue;
     const small = det.box[2] < MIN_FACE_SIZE || det.box[3] < MIN_FACE_SIZE;
     if (small && !retryFaces.has(det)) continue;
@@ -279,6 +281,7 @@ async function recognizeCharacters(
   const regions: (Box | null)[] = persons.length > 0 ? persons.map((p) => p.box) : [null];
 
   for (const box of regions) {
+    checkCancellation();
     const buf = box ? await cropRegion(imageBuffer, box) : imageBuffer;
     const embedding = ccipGallery.length > 0 ? await extractCcipEmbedding(buf) : null;
     const best = embedding
@@ -357,6 +360,7 @@ async function recognizeCostumes(
 
   const matches: Match[] = [];
   for (const person of persons) {
+    checkCancellation();
     const heads = detectionsInside(person.box, animeFaces).map((f) => f.box);
     const region = await cropWithMask(imageBuffer, person.box, heads);
 
@@ -420,10 +424,13 @@ export async function analyzeImage(
 
   // Keep competitors within an enabled kind for margin checks, but never emit or
   // collect candidates for names outside the request. Disabled kinds do no inference.
+  checkCancellation();
   const faces = facesEnabled
     ? await recognizeFaces(imageBuffer, realFaces, cfg, targets?.face) : { strong: [], weak: [] };
+  checkCancellation();
   const characters = charactersEnabled
     ? await recognizeCharacters(imageBuffer, animePersons, cfg, targets?.character) : { strong: [], weak: [] };
+  checkCancellation();
   const costumes = costumesEnabled
     ? await recognizeCostumes(imageBuffer, animePersons, animeFaces, cfg, targets?.costume) : [];
 
