@@ -29,6 +29,8 @@
  */
 
 import path from "path";
+import { WorkerQueue } from "./worker-queue";
+import { jobSignal, checkCancellation, runCancellable, JobCancelled } from "./job-cancellation";
 import nodeCrypto from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
@@ -106,6 +108,8 @@ function isAllowedImageUrl(raw: string): boolean {
 }
 
 interface Job {
+  cancelToken?: string;
+  relatedJobId?: string;
   analysisOnly?: boolean;
   forceAnalysis?: boolean;
   mediaCacheKeys?: string[];
@@ -193,7 +197,8 @@ async function brokerFetch(pathname: string, init: RequestInit = {}): Promise<an
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), BROKER_REQUEST_TIMEOUT_MS);
+  const timeoutMs = pathname === "/queue/sync" ? 75000 : BROKER_REQUEST_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let response: Response;
   let responseBody: Buffer;
   try {
@@ -208,7 +213,7 @@ async function brokerFetch(pathname: string, init: RequestInit = {}): Promise<an
     responseBody = await readBrokerBody(response);
   } catch (e) {
     if (controller.signal.aborted) {
-      const timeoutError = new Error(`broker request timeout after ${BROKER_REQUEST_TIMEOUT_MS}ms - path: ${pathname}`) as Error & { cause?: unknown };
+      const timeoutError = new Error(`broker request timeout after ${timeoutMs}ms - path: ${pathname}`) as Error & { cause?: unknown };
       timeoutError.cause = e;
       throw timeoutError;
     }
@@ -267,20 +272,53 @@ async function verifyBroker(): Promise<void> {
   console.log(`Broker verified - broker: ${BROKER_URL}, protocol: ${health.protocol}, jobs: ${health.jobs}, results: ${health.results}`);
 }
 
-async function claimJob(): Promise<Job | null> {
-  // Let the broker order all eligible work by post time instead of alternating kinds.
-  // Claim only one job so leases do not expire while waiting behind local work.
+const queue = new WorkerQueue<Job>();
+const kinds = FULL_MODE ? ["ocr", "image"] : ["ocr"];
+
+function claimRequest() {
   const cacheKeys = [...ocrResultCache.probeKeys(64), ...visionResultCache.probeKeys(64)];
-  const data = await brokerFetch("/claim", {
-    method: "POST",
-    body: JSON.stringify({ max: 1, workerId: WORKER_ID, cacheKeys, kinds: FULL_MODE ? ["ocr", "image"] : ["ocr"] }),
-  });
-  const jobs: Job[] = Array.isArray(data?.jobs) ? data.jobs : [];
-  const windows = data?.cacheWindows || {};
-  ocrResultCache.sync(windows);
-  visionResultCache.sync(windows);
-  if (jobs[0]) jobs[0].cacheWindows = windows;
-  return jobs[0] || null;
+  return { max: 1, workerId: WORKER_ID, watchCancellation: true, includeRelated: FULL_MODE,
+    kinds, cacheKeys, queueCursor: queue.cursor, relatedPending: queue.pending > 0 };
+}
+
+async function receiveQueue(data: any, active?: () => boolean) {
+  for (;;) {
+    if (active && !active()) return;
+    if (data.cacheWindows) {
+      ocrResultCache.sync(data.cacheWindows);
+      visionResultCache.sync(data.cacheWindows);
+      for (const job of data.jobs || []) job.cacheWindows = data.cacheWindows;
+    }
+    queue.receive(data);
+    if (!data.queueSync?.more) return;
+    data = await brokerFetch("/queue/sync", {
+      method: "POST", body: JSON.stringify({ kinds, queueCursor: queue.cursor }),
+    });
+  }
+}
+
+function watchClaim(job: Job) {
+  if (!job.cancelToken) return undefined;
+  let deadline = queue.nextCheck(performance.now());
+  return async (active: () => boolean) => {
+    const data = await brokerFetch("/queue/sync", { method: "POST", body: JSON.stringify({
+      jobId: job.jobId, cancelToken: job.cancelToken, wait: true,
+      waitMs: Math.max(1, Math.ceil(deadline - performance.now())), kinds, queueCursor: queue.cursor,
+    }) });
+    if (!data.cancelled && active()) {
+      await receiveQueue(data, active);
+      do { deadline += 60000; } while (deadline <= performance.now());
+    }
+    return data;
+  };
+}
+
+async function claimJob(next?: any): Promise<Job | null> {
+  if (next) await receiveQueue(next);
+  else if (!queue.pending) {
+    await receiveQueue(await brokerFetch("/claim", { method: "POST", body: JSON.stringify(claimRequest()) }));
+  }
+  return queue.take() || null;
 }
 
 // Empty claims have no job rows, so keep a sparse file heartbeat to distinguish an idle
@@ -342,7 +380,8 @@ async function fetchImageOnce(url: string): Promise<Buffer> {
   try {
     for (let redirects = 0; redirects <= 5; redirects++) {
       if (!isAllowedImageUrl(url)) throw new Error("image URL rejected");
-      const response = await fetch(url, { signal: controller.signal, redirect: "manual" });
+      const signal = jobSignal();
+      const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, redirect: "manual" });
       if (response.status >= 300 && response.status < 400 && response.headers.get("location")) {
         await response.body?.cancel();
         url = new URL(response.headers.get("location")!, url).href;
@@ -391,6 +430,7 @@ async function fetchImage(url: string, onFailure?: (error: string) => void): Pro
   try {
     return await fetchImageOnce(url);
   } catch (first: any) {
+    checkCancellation();
     const reason = first.name === "AbortError" ? "timeout" : first.message;
     console.warn(`Image fetch failed, retrying once - url: ${url}, error: ${reason}`);
   }
@@ -398,6 +438,7 @@ async function fetchImage(url: string, onFailure?: (error: string) => void): Pro
   try {
     return await fetchImageOnce(url);
   } catch (second: any) {
+    checkCancellation();
     const reason = summarizeAnalysisError(second);
     onFailure?.(reason);
     console.warn(`Image fetch failed twice, skipping this image - url: ${url}, error: ${reason}`);
@@ -457,6 +498,7 @@ async function runJob(job: Job, attemptId: string) {
     let reusedFromImageUrl: string | undefined;
     if (!cached) {
       const buffer = await fetchImage(url);
+      checkCancellation();
       if (!buffer) {
         appendAnalysisLog({ event: "image_result", ...imageRef, status: "fetch_failed" });
         continue;
@@ -468,9 +510,11 @@ async function runJob(job: Job, attemptId: string) {
           imageSha256, url, () => performOCR(buffer, searchLists, cfg.ocr),
         ));
       } catch (e: any) {
+        checkCancellation();
         appendAnalysisLog({ event: "image_result", ...imageRef, status: "ocr_failed", imageSha256, error: e.message });
         throw e;
       }
+      checkCancellation();
       if (!job.analysisOnly) ocrResultCache.set(url, analysisKey, result, imageSha256, bytes, brokerKey,
         brokerKey ? job.cacheWindows?.[brokerKey] : undefined);
     }
@@ -539,6 +583,7 @@ async function runVisionJob(job: Job, attemptId: string) {
     if (!cached) {
       let fetchError = "image fetch failed";
       const buffer = await fetchImage(url, error => { fetchError = error; });
+      checkCancellation();
       if (!buffer) {
         warnings.push(`${url}: ${fetchError}`);
         appendAnalysisLog({ event: "image_result", ...imageRef, status: "fetch_failed", error: fetchError });
@@ -551,9 +596,11 @@ async function runVisionJob(job: Job, attemptId: string) {
           imageSha256, url, () => analyzeNamedImage(buffer, names, cfg),
         ));
       } catch (e: any) {
+        checkCancellation();
         appendAnalysisLog({ event: "image_result", ...imageRef, status: "analysis_failed", imageSha256, error: summarizeAnalysisError(e) });
         throw e;
       }
+      checkCancellation();
       if (!job.analysisOnly) visionResultCache.set(url, analysisKey, result, imageSha256, bytes, brokerKey,
         brokerKey ? job.cacheWindows?.[brokerKey] : undefined);
     }
@@ -588,13 +635,26 @@ async function tick(): Promise<void> {
     const attemptId = nodeCrypto.randomUUID();
     let payload: { found: string[]; regions: number; error: string | null };
     try {
-      payload = job.kind === "image" ? await runVisionJob(job, attemptId) : await runJob(job, attemptId);
+      const claimed = job;
+      payload = await runCancellable<typeof payload>(watchClaim(job),
+        () => claimed.kind === "image" ? runVisionJob(claimed, attemptId) : runJob(claimed, attemptId));
       appendAnalysisLog({
         event: "job_result", mode: "worker", workerId: WORKER_ID, attemptId,
         jobId: job.jobId, postUrl: job.postUrl, kind: job.kind || "ocr", names: job.names, ...payload,
       });
     } catch (e: any) {
-      // OCR 자체가 터진 경우. 결과를 올리지 않고 lease를 놓아 다음에 다시 잡히게 한다.
+      if (e instanceof JobCancelled) {
+        queue.discardRelated(job);
+        console.log(`Job cancelled - jobId: ${job.jobId}, ms: ${Date.now() - startedAt}`);
+        try {
+          job = await claimJob();
+          recordBrokerClaimSuccess(job);
+        } catch (claimError) {
+          recordBrokerClaimFailure(claimError);
+          return;
+        }
+        continue;
+      }
       const error = summarizeAnalysisError(e);
       console.error(`Job failed - jobId: ${job.jobId}, error: ${error}`);
       try {
@@ -606,7 +666,7 @@ async function tick(): Promise<void> {
       }
       try {
         await brokerFetch(`/jobs/${encodeURIComponent(job.jobId)}/release`, {
-          method: "POST", body: JSON.stringify({ error }),
+          method: "POST", body: JSON.stringify({ error, cancelToken: job.cancelToken }),
         });
       } catch (releaseErr: any) {
         console.warn(`Release failed - jobId: ${job.jobId}, error: ${summarizeAnalysisError(releaseErr)}`);
@@ -615,12 +675,21 @@ async function tick(): Promise<void> {
     }
 
     const elapsedMs = Date.now() - startedAt;
+    let next;
     let deliveryStatus: "uploaded" | "already_completed" = "uploaded";
     try {
-      await brokerFetch(`/jobs/${encodeURIComponent(job.jobId)}/result`, {
+      const reportAt = performance.now();
+      const reply = await brokerFetch(`/jobs/${encodeURIComponent(job.jobId)}/result`, {
         method: "POST",
-        body: JSON.stringify({ ...payload, elapsedMs }),
+        body: JSON.stringify({ ...payload, elapsedMs, cancelToken: job.cancelToken,
+          ...(queue.cursor && { nextClaim: claimRequest() }) }),
       });
+      queue.reported(reportAt);
+      if (reply.matched && job.relatedJobId) {
+        queue.discardRelated(job);
+        console.log(`Related job cancelled - winner: ${job.jobId}, related: ${job.relatedJobId}`);
+      }
+      next = reply.next;
       console.log(
         `Job done - jobId: ${job.jobId}, images: ${job.imageUrls.length}, found: ${payload.found.length}, regions: ${payload.regions}, ms: ${elapsedMs}, error: ${payload.error ?? "none"}, postUrl: ${job.postUrl}`,
       );
@@ -631,7 +700,7 @@ async function tick(): Promise<void> {
       // 남은 큐를 계속 비운다.
       if (e.status === 409) {
         deliveryStatus = "already_completed";
-        console.log(`Job already answered by another worker - jobId: ${job.jobId}, ms: ${elapsedMs}`);
+        console.log(`Job already retired - jobId: ${job.jobId}, ms: ${elapsedMs}`);
       } else {
         // 그 외에는 job이 브로커에 그대로 남는다. 재시도가 곧 그 job의 재실행이다.
         const error = summarizeAnalysisError(e);
@@ -645,7 +714,7 @@ async function tick(): Promise<void> {
     // 대기 중인 job이 더 있으면 다음 폴링을 기다리지 않고 이어서 비운다. 노트북이 오래
     // 꺼져 있다가 켜졌을 때 1분에 하나씩 처리하면 하루치를 따라잡지 못한다.
     try {
-      job = await claimJob();
+      job = await claimJob(next);
     } catch (e: any) {
       recordBrokerClaimFailure(e);
       console.warn(`Claim failed - broker: ${BROKER_URL}, error: ${summarizeAnalysisError(e)}`);

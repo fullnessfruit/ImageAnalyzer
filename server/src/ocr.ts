@@ -18,6 +18,7 @@ import * as ort from "onnxruntime-node";
 import sharp from "sharp";
 import fs from "fs";
 import { getModelPath } from "./model-downloader";
+import { checkCancellation } from "./job-cancellation";
 import { loadV5Session } from "./ocr-model-cache";
 
 // ============================================================
@@ -554,6 +555,7 @@ async function recognizeBatch(model: RecModel, strips: Strip[]): Promise<Lattice
   const lattices: Lattice[] = new Array(strips.length);
 
   for (let start = 0; start < order.length; start += REC_BATCH) {
+    checkCancellation();
     const group = order.slice(start, start + REC_BATCH);
     const maxW = Math.max(...group.map((i) => strips[i].width));
     const px = REC_HEIGHT * maxW;
@@ -933,6 +935,7 @@ export async function performOCR(
   const sources = [src, ...(await enlargedSmallImageTiles(src))];
   const regions: { src: RawSrc; box: TextBox }[] = [];
   for (const source of sources) {
+    checkCancellation();
     for (const box of await detectTextRegions(source, opts.detScales)) regions.push({ src: source, box });
   }
   let detMs = Date.now() - tDet;
@@ -955,7 +958,10 @@ export async function performOCR(
   const tStrip = Date.now();
   const ranked = regions.sort((a, b) => b.box.score - a.box.score).slice(0, MAX_REGIONS);
   const strips: Strip[] = [];
-  for (const region of ranked) strips.push(...(await buildStripsForRegion(region.src, region.box, minStripWidth, includeVerticalCells)));
+  for (const region of ranked) {
+    checkCancellation();
+    strips.push(...(await buildStripsForRegion(region.src, region.box, minStripWidth, includeVerticalCells)));
+  }
   let stripMs = Date.now() - tStrip;
 
   // 검색어를 표현할 수 있는 모델은 전부 돌리고 점수로 승부를 가린다.
