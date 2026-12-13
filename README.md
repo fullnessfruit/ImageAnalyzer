@@ -85,6 +85,24 @@ Windows x64 ships with the C++20 module. `npm run build` prepares it when missin
 Models (~1.04 GiB) download automatically on first run.
 `server.bat` starts the full broker worker (OCR, faces, characters and costumes); `server_local.bat` selects the local broker at 127.0.0.1:3100. Use `server-ocr.bat` / `server-ocr_local.bat` for OCR only. All workers use the same broker and `OCR_BROKER_SECRET` as VoiceAnalyzer, and open no incoming port. The extension sends its shared target-name list; names exactly match registered data folders. Run the existing registration commands after adding reference images. The manual HTTP API remains available via `npm run server`.
 Run `server_status.bat` to open a separate live status window for the already running worker. It reads the latest local audit log every 10 seconds and shows the worker PID, process state, last action and its age without restarting or claiming jobs. `npm run worker:status` does the same from a terminal.
+
+On a fresh Windows installation, `setup.bat` prepares the shared key, dependencies, models and database. The worker reads the existing key. After a code update, a worker with the base dependencies installed checks for `quico` before connecting. If it is missing, the worker installs its pinned dependencies in an isolated cache. If that fails, it can still use TCP or WebSocket. Check the startup log for the actual transport.
+
+### Power-saving workers
+
+Use `--power-save` to stop ONNX Runtime threads from spinning as soon as the last inference on a session returns. The next inference still uses four threads. Omit the flag for the default ONNX waiting behavior. The worker prints `powerSave: true` or `powerSave: false` when it is ready.
+
+| Worker | Standard | Power saving |
+|---|---|---|
+| Full | `server.bat` | `server_powersave.bat` |
+| Full, local broker | `server_local.bat` | `server_local_powersave.bat` |
+| Full, timed shutdown | `server_shutdown.bat` | `server_shutdown_powersave.bat` |
+| OCR | `server-ocr.bat` | `server-ocr_powersave.bat` |
+| OCR, local broker | `server-ocr_local.bat` | `server-ocr_local_powersave.bat` |
+| OCR, timed shutdown | `server-ocr_shutdown.bat` | `server-ocr_shutdown_powersave.bat` |
+
+Each power-saving launcher passes `--power-save` to its standard counterpart. You can also run `server.bat --power-save`, `npm run worker -- --all --power-save` or `npm run worker -- --ocr-only --power-save`. The supervisor forwards the same flags on each retry. The timed launchers schedule Windows shutdown once at startup, with a default delay of two hours. To cancel the OS timer run `shutdown /a`. The battery threshold and broker settings are independent of this option.
+
 If a target name exists in both a character and costume gallery, plain `Character A` requires an identity hit for `found`; costume hits still appear in typed `matches`. Add `costume:Character A` to the extension's media-analysis names to request the outfit independently. The worker returns that exact target string in `found` for a costume hit. `character:<name>` and `face:<name>` select one gallery kind explicitly. Costume matches require both a gallery similarity score and evidence of a distinctive clothing tag from a reference image; this rejects the similar but different outfits in the labeled samples while retaining the tested school-uniform matches.
 
 ### Labeled OCR samples

@@ -10,6 +10,7 @@
  */
 
 import path from "path";
+import { powerSaveEnabled } from "./native-runtime";
 import { WorkerQueue } from "./worker-queue";
 import { jobSignal, checkCancellation, runCancellable, JobCancelled } from "./job-cancellation";
 import nodeCrypto from "crypto";
@@ -646,7 +647,7 @@ async function main() {
   );
 
   if (!BROKER_SECRET) throw new Error("OCR_BROKER_SECRET is required");
-  await connection.socket.ensure().catch(() => {});
+  await connection.connect();
   await ensureModelsDownloaded(MODELS_DIR, !FULL_MODE);
   if (FULL_MODE) {
     const { initDB } = await import("./db");
@@ -657,7 +658,7 @@ async function main() {
     await prepareFaceVerifier();
   }
   await initOCR(MODELS_DIR);
-  console.log(`Worker ready - kinds: ${FULL_MODE ? "ocr,image" : "ocr"}`);
+  console.log(`Worker ready - kinds: ${FULL_MODE ? "ocr,image" : "ocr"}, powerSave: ${powerSaveEnabled}`);
 
   // Local status only. A sleeping worker sends no claims until a work signal arrives.
   setInterval(() => {
