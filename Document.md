@@ -298,7 +298,7 @@ CLI는 OCR뿐 아니라 `faces`·`facesWeak`·`characters`·`charactersWeak`·`c
 재검증 시 기록된 SHA-256과 다시 받은 이미지의 해시를 비교한다. 로그 행은 요청과 모델의
 판정 기록이지 눈으로 확인한 정답 표기가 아니다.
 
-**워커 모드 (`npm run worker` / `server-ocr.bat`)**: HTTP 서버 대신 브로커를 당겨 일한다. 호출자인 크롬 확장은 공인 주소를 가진 매우 사양이 낮은 머신에서 돌고 이 프로그램은 집 노트북(NAT 안)에서 도는데, 확장이 노트북을 호출할 수 없으므로 방향을 뒤집은 것이다. 서버 모드는 그대로 남아 있고 같은 기계에서 부를 수 있을 때 쓴다. 상세는 `server/src/worker.ts`.
+**워커 모드 (`npm run worker` / `server-ocr.bat`)**. `server/src/worker.ts`는 브로커에 나가는 연결을 만들고 작업 변경 신호가 오면 배정을 받는다. OCR 전용 모드는 갤러리를 열지 않는다. 직접 요청을 처리하는 HTTP 서버는 `npm run server`로 실행한다.
 
 **Windows 실행**: `server.bat`은 공통 브로커에서 OCR·image 작업을 받는 전체 워커(`npm run worker -- --all`)다. `server_local.bat`은 동일 워커를 127.0.0.1:3100에 연결한다. `server-ocr.bat`과 `server-ocr_local.bat`은 OCR 작업만 받으며 이미지 인물 분석을 하지 않는다. 전체 워커도 수신 포트를 열지 않는다. 수동 직접 호출 API는 `npm run server`/`npm run server:ocr`로 실행한다. `_shutdown.bat` 런처는 기존대로 OS 종료를 예약한 뒤 대응 런처를 부른다.
 
@@ -353,15 +353,15 @@ ImageAnalyzer 음성의 **불일치**이지 정답 자료가 아니므로 이미
 ## 파일별 상세
 
 ### package.json / package-lock.json
-**역할**: Node.js 실행·빌드 의존성 관리. 갤러리 DB용 `better-sqlite3`는 Node.js 26용
-Windows 바이너리가 있는 12.10.1 이상을 사용한다. `package-lock.json`은 실제 설치 버전을
-고정하므로 Node.js를 갱신한 머신에서는 잠금 파일에 맞춰 다시 설치하면 된다.
+Node.js 24 이상과 `package-lock.json`에 고정한 패키지를 사용한다. 갤러리는 `node:sqlite`로 열며 `onnxruntime-node` 1.24.3의 런타임을 C++에서 로드한다. Node.js를 바꾼 뒤에는 `npm ci`로 다시 설치한다.
 
-이 머신의 npm 11.20은 미승인 의존성의 설치 스크립트를 기본적으로 실행하지 않는다. `allowScripts`는
-잠금 파일에 설치된 `better-sqlite3`, `onnxruntime-node`, `sharp`의 정확한 버전만 허용한다.
-세 패키지가 각각 SQLite 바인딩, ONNX Runtime, 이미지 처리 바이너리를 준비하므로 새
-머신에서 `npm install`/`npm ci`를 할 때 이 승인 목록이 필요하다. 패키지 버전을 바꾸면
-해당 항목도 새 설치 버전에 맞춰 갱신한다.
+`allowScripts`는 ONNX Runtime과 Sharp 설치에 필요한 버전만 허용한다. `npm run build`와 서비스 감독 스크립트는 네이티브 모듈이 없을 때 빌드한 후 TypeScript를 컴파일한다.
+
+### server/native/ · server/src/native-runtime.ts
+
+`build.cjs`는 `headers.json`의 SHA-256으로 헤더를 검증하고 C++20 Node-API 모듈을 컴파일한다. Windows x64는 `vision-win32-x64.node`를 배포한다. `native-runtime.ts`는 파일 해시로 구분한 실행 사본을 로드해 동작 중에도 배포 파일을 교체할 수 있도록 한다.
+
+`runtime.cpp`는 ONNX 세션 생성·추론을 비동기로 실행하고 취소 요청 시 실행 중인 호출의 `RunOptions`에 종료를 요청한다. `vision.hpp`는 픽셀 변환·CTC 판독과 키워드 점수·정규화·갤러리 비교를 담당한다. 이미지 디코딩, 영역 선정, 결과 조합, 등록 및 통신은 Node.js에서 처리한다.
 
 ### config.json
 ```json
@@ -705,8 +705,9 @@ Performer A의 확정 얼굴은 유지하고 다른 사람에게 붙은 약한 �
 
 `getGallery()`가 이름별로 묶어 L2 정규화된 벡터 목록과 centroid를 만든다.
 
-`bufferToFloat32()` - better-sqlite3의 Buffer는 공용 풀의 뷰라 byteOffset이 4바이트 정렬이라는
-보장이 없다. `ArrayBuffer.slice`로 0-오프셋 복사본을 만들어야 Float32Array 생성이 안전하다.
+`bufferToFloat32()`는 SQLite가 돌려준 `Uint8Array`의 정확한 바이트 범위만 0 오프셋으로 복사해 `Float32Array`를 만든다.
+
+`prepareFaceVerifier()`는 전체 분석을 시작할 때 승인된 기본 벡터에 대응하는 보조 벡터를 확인한다. 누락된 경우 `data/faces` 내부의 등록 원본을 다시 정렬해 ArcFace 유사도가 0.99999 이상일 때만 GlintR100 벡터를 `temp.derived_verifiers`에 만든다. 이름·경로·기존 벡터가 일치하고 영구 보조 벡터가 없을 때만 조회한다. 원본 DB에 임시 벡터를 쓰지 않는다.
 
 ### server/src/model-downloader.ts
 **역할**: ONNX 자동 다운로드.
@@ -751,8 +752,7 @@ JSON 문자열 안에서 이스케이프되므로 `rg`로 행 단위 검색할 �
 CLI도 실패를 보고한다. `summarizeAnalysisError()`는 원인 체인의 이름·메시지·시스템 오류
 코드를 최대 6단계·2,000자의 한 줄로 만든다. 순환 원인은 중단하며 워커의 로컬 오류 로그와
 브로커 release가 같은 요약을 사용한다. 워커의 `broker_poll` 행은 첫 claim 성공·실패,
-실패 후 복구, 빈 큐를 계속 확인 중임을 나타내는 10분 간격의 기록을 남긴다. 반복되는
-실패도 10분마다 한 번씩 기록해 브로커 중단과 워커 정지를 사후에 구분할 수 있다.
+복구와 연결 유지 중인 유휴 상태를 기록한다. 유휴 기록 간격은 10분이다. 반복되는 실패는 10분에 한 번까지만 파일에 남긴다.
 
 ### server/src/job-image-cache.ts
 **역할**: 한 브로커 job 안의 동일 바이트와 여러 job 사이의 동일 URL을 중복 추론하지 않는다.
@@ -786,8 +786,7 @@ CLI도 실패를 보고한다. `summarizeAnalysisError()`는 원인 체인의 �
 `processAlive()`는 Windows에서 신호 0으로 PID 존재를 확인하고, `latestWorkerLog()`는 살아
 있는 PID의 로그를 우선한다. `lastEntry()`는 큰 파일 전체를 반복해서 읽지 않고 끝부분부터
 늘려 읽으며 쓰기가 덜 끝난 마지막 행은 건너뛴다. `describe()`는 이벤트를 간결한 작업
-상태로 바꾸고 `printStatus()`는 최근 기록이 10분 이상 없으면 로그만으로 폴링을 확정할
-수 없다고 표시한다. 브로커 claim·모델 로드·워커 재시작은 하지 않는다.
+상태로 바꾼다. 최근 10분간 기록이 없으면 `printStatus()`가 연결 상태 확인이 필요하다고 표시한다. 상태 조회는 작업을 배정받거나 모델을 로드하지 않는다.
 
 ### server_shutdown.bat
 **역할**: 전체 분석 워커를 실행하면서 Windows에 정해진 시간 뒤의 PC 종료를 등록한다.
@@ -796,7 +795,7 @@ CLI도 실패를 보고한다. `summarizeAnalysisError()`는 원인 체인의 �
 `shutdown /a`로 취소한다. 이미 종료 예약이 있거나 예약에 실패하면 워커를 켜지 않는다.
 
 ### server/src/worker.ts
-**역할**: 브로커 폴링 워커. NAT 안쪽에서 도는 실행 모드이며 HTTP 서버를 열지 않는다.
+**역할**. NAT 안쪽의 워커가 브로커에 상시 연결한다. 워커는 수신 포트를 열지 않는다.
 전체 모드는 브로커 확인 후 모델과 DB를 열고 얼굴 검증 모델 및 승인 갤러리의 짝을
 검사한다. OCR 전용 모드는 이 얼굴 경로를 로드하지 않는다.
 `runJob()`은 각 URL을 처리하기 전에 job의 원본 TSV·키워드별 제외어·URL을 파일에 남긴다. 이미지별 제외 판정은 `detail[].excludedBy`에 기록하고 유효한 `matchedKeywords`를 합친다. 브로커에는 키워드 식별자와 `{imageUrl, keyword, terms}` 제외 근거도 올린다. URL 거부·
@@ -816,7 +815,7 @@ URL 대응은 유지된다. 비전 설정은 job 시작 때 한 번 읽는다.
 NAT가 막는 건 *확장 → 노트북* 한 방향이라, 노트북이 브로커
 (`AnnouncementAggregator/ocr-broker`)를 당겨 작업을 가져가고 결과를 올린다.
 
-**종류별 모드**: 기본/`--ocr-only`/IMAGEANALYZER_OCR_ONLY=1은 OCR만 claim한다. `--all`이 명시되고 OCR 전용 설정이 없을 때만 전체 모드이며 비전 모델·DB도 준비한다. 전체 모드는 한 번의 `/claim`에 `kinds: ["ocr", "image"]`, `max: 1`을 보내 두 종류 중 포스트 게시 시각이 가장 오래된 작업을 받는다(게시 시각이 없으면 브로커 접수 시각). 종류별로 강제 교대하지 않으므로 작업량이 다른 두 종류도 브로커의 공통 순서를 따른다. 받은 작업의 분석·결과 업로드를 끝낸 뒤 다음 한 건을 요청한다. 음성 작업은 수령하지 않는다.
+**종류별 모드**. 기본값과 `--ocr-only` 또는 `IMAGEANALYZER_OCR_ONLY=1`은 OCR 전용이다. `--all`이고 전용 설정이 없으면 OCR과 사진을 모두 배정받는다. 오래된 포스트를 우선하고 게시 시각이 없으면 접수 시각을 쓴다. 연결된 OCR과 사진은 한 번에 배정받아 OCR부터 처리한다. 음성 작업은 받지 않는다.
 
 **20장 포스트와 인용 20장도 URL 40개를 한 job으로 받는다.** 장 수로 자르거나 이미지를 미리 병렬 다운로드하지 않는다. OCR·이미지 분석 모두 한 장의 다운로드와 추론을 끝낸 뒤 다음 URL로 넘어간다. 각 이미지 로그의 `imageIndex`·`imageCount`와 콘솔의 `image: N/전체`로 진행을 확인한다. 결과 캐시는 판정만 보관하고 원본 버퍼는 보관하지 않는다.
 
@@ -827,43 +826,22 @@ NAT가 막는 건 *확장 → 노트북* 한 방향이라, 노트북이 브로�
 이유 - 워커가 자기 `searchStrings.tsv`를 보면 "목록에 없어서 못 찾음"과 "있는데 못 읽음"이
 구분되지 않아 확장의 미스 보고가 무의미해진다.
 
-`verifyBroker()` - 기동 시 상대가 정말 브로커인지(`GET /health`의 `service === 'ocr-broker'`) 확인한다.
-포트를 쥐고 있는 것과 브로커인 것은 다르고, 다른 프로그램이 그 포트를 잡고 있으면 claim이 매번
-빈 응답처럼 보여 "할 일이 없다"와 구분되지 않아 워커가 영원히 조용히 논다. **모델 로드 전에**
-부른다 - 주소가 틀렸으면 ONNX를 올릴 이유가 없다. 두 실패를 구분한다:
-- *닿지 않음* → 경고만 하고 계속 폴링. 브로커가 아직 안 떴거나 방화벽이 막고 있을 수 있다
-- *닿았는데 브로커가 아님* → 설정이 틀린 것이고 폴링해도 낫지 않으므로 즉시 종료(exit 1)
+`worker-connection.js`는 `broker-socket.js`를 통해 TCP 또는 WebSocket으로 서명된 초기 응답을 받고 인증서 지문을 확인한다. 이후 WebTransport 연결에 성공하면 QUIC으로 전환하고 실패하면 기존 연결을 유지한다. 연결을 잃으면 최초 10분은 1분, 1시간까지는 10분, 이후에는 1시간 간격으로 재접속한다.
 
 **루프**
 - `server/src/worker-queue.ts`는 최초 배정 때 실행 가능한 입력 전체를 저장한다. 이후 `queueSync`의 변경·제거를 적용하고 `queueRef` 배정은 제거 전에 로컬 입력과 합친다. 커서가 무효면 전체를 다시 받는다. 목록에 있어도 브로커가 배정한 작업만 실행한다.
 - 전체 모드에서 서로 연결된 OCR·사진을 함께 배정받으면 OCR부터 처리한다. 결과 업로드 응답의 `matched`가 참이면 `discardRelated`가 양방향 `relatedJobId`가 일치하는 다음 작업을 제거한다. 미일치이면 남은 작업을 실행한다. OCR 전용 모드는 OCR만 받는다.
-- 결과를 즉시 올리고 같은 응답으로 변경분과 다음 배정을 받는다. `server/src/job-cancellation.ts`는 취소 토큰을 받은 작업에 한해 `/queue/sync` 응답을 기다린다. 브로커가 취소하면 즉시 응답하고, 계속 작업 중이면 마지막 결과 보고 기준 1분 간격으로 변경분을 준다. `AsyncLocalStorage`로 작업을 구분해 다운로드와 모델 호출 사이에서 중지한다. 실행 중인 단일 추론은 끝날 수 있다. 취소는 실패로 반환하지 않는다.
-- 큐가 빈 것은 정상이므로 콘솔에는 처음과 이후 약 1분마다 `Broker idle`을 한 줄씩
-  찍는다. 파일에는 첫 빈 claim과 이후 10분 간격의 `broker_poll: idle`을 남긴다.
-  작업을 잡으면 `Job started`를 즉시 찍고 완료 시 `Job done`을 찍어 처리 중임을 보여준다
-- `brokerFetch()`는 `/queue/sync`는 75초, 다른 요청은 60초로 제한한다. 서버가 죽은 소켓에
-  응답하지 않아도 한 요청이 폴링 루프를 영구히 붙잡지 못하고 다음 간격에 재시도한다.
-  재시도 횟수나 중단 시각의 상한은 없다. 첫 실패와 복구 및 장기 실패의 10분 간격 기록은
-  `broker_poll`에 남긴다. `/claim`은 lease를 만들 수 있어 자동으로 즉시 재전송하지 않는다
+- 결과를 즉시 보고하고 같은 응답에서 다음 배정과 큐 변경을 받는다. `watchClaim`은 취소 토큰이 있으면 `/queue/sync`로 취소 신호를 기다린다. 작업이 계속되면 마지막 보고 기준 1분마다 변경분을 받는다. `job-cancellation.ts`는 해당 작업의 다운로드와 추론을 중단한다. 취소를 실패로 보고하지 않는다.
+- 대기 중에는 작업 신호 또는 재연결을 기다린다. `broker_poll`의 유휴 기록은 10분마다 로컬 연결 상태만 확인한다. 개별 요청 제한은 `/queue/sync` 75초, 그 외 60초다. 배정 응답을 잃어도 임대를 만들 수 있는 요청을 즉시 반복하지 않는다.
 
-`brokerFetch`는 `Accept-Encoding: gzip`으로 JSON 응답을 받으며 Fetch가 해제한 바이트를
-`readBrokerBody`로 순차 수집한다. 해제 후 8MiB를 넘으면 reader를 취소하고 실패하므로
-압축된 큰 응답이 메모리 상한을 우회하지 않는다. 브로커 리다이렉트도 거절한다.
-서명이 검증된 응답의 `Accept-Encoding: gzip`을 확인하면 이후 JSON 업로드도 gzip level 1로
-압축한다. 1KiB 미만은 시도하지 않고, 절약량이 64바이트 이상이면서 5% 이상일 때만
-압축본을 쓴다. 지원 확인을 위한 추가 요청이나 형식을 바꾼 자동 재전송은 없다.
-요청 HMAC은 실제 업로드 바이트, 응답 HMAC은 HTTP 압축 해제 후 원래 JSON 바이트를 검증한다.
+`BrokerSocket`은 이진 프레임에서 서명과 요청 ID를 검증한다. 워커는 8MiB 상한을 확인하고, gzip을 사용한 경우 해제된 데이터에도 상한을 적용한다.
 이미지는 기존대로 pbs.twimg.com에서 직접 받으며 파일 자체를 브로커에 올리거나 재압축하지 않는다.
 
-`recordBrokerClaimSuccess()` / `recordBrokerClaimFailure()`는 claim의 첫 결과와 연결 상태
-전환을 기록하고, 작업이 없는 동안에는 파일에 10분마다 한 행, 콘솔에 약 1분마다 한 줄을
-남긴다. 실패 횟수와 경과 시간은
-복구 행에도 실린다. `writeBrokerPollLog()`는 기록 파일 오류를 콘솔에 한 줄로 보고하되
-로그 파일 문제 때문에 실제 claim 재시도를 멈추지 않는다.
+`recordBrokerClaimSuccess()`와 `recordBrokerClaimFailure()`는 상태 전환과 실패 횟수·경과 시간을 남긴다. `writeBrokerPollLog()`의 실패는 작업 처리를 중지하지 않는다.
 
 **실패 처리**
 - OCR 자체가 터지면 결과를 올리지 않고 `POST /jobs/<id>/release`로 lease만 놓는다 → 다음
-  폴링에서 다시 잡힌다. 결과가 올라와야만 브로커가 job을 지우므로 유실되지 않는다. 브로커는 이
+  배정에서 다시 잡힌다. 브로커는 이
   재시도를 job당 한 번만 허용한다. release는 `{error}`에 실제 오류와 중첩 원인 요약을
   전달한다. 두 번째 release면 브로커가 에러 결과로 job을 닫되 image 작업의 원래 입력과
   시도별 원인은 별도 실패 기록에 보존한다. 확장은 분석 실패를 정상 불일치와 구분한다.
@@ -886,7 +864,7 @@ NAT가 막는 건 *확장 → 노트북* 한 방향이라, 노트북이 브로�
 
 - `OCR_WORKER_BATTERY_SHUTDOWN_PERCENT` - **코드 기본값은 0(꺼짐)**, `server-ocr.bat`과 `server.bat`이 미설정 시 25로 켠다. 라이브러리 기본값은 안전한 쪽, 켜는 것은 런처의 책임
 - **방전 중일 때만 발동한다.** `Win32_Battery.BatteryStatus === 1`(Discharging)만 방전으로 보고, 3(Fully Charged)·4(Low) 같은 애매한 값은 세지 않는다 - 애매할 때 PC를 끄는 것보다 안 끄는 쪽이 안전하다. AC에 꽂혀 있으면 몇 퍼센트든 안 끈다
-- **폴링 틱과 별개의 `setInterval`로 돈다** (`OCR_WORKER_BATTERY_CHECK_MS`, 기본 60초). 틱 경계에서만 보면 job이 밀렸을 때 그 배수만큼 못 보는데 배터리는 그 사이에도 준다
+- `OCR_WORKER_BATTERY_CHECK_MS`(기본 60초) 간격의 독립 타이머로 확인한다. 분석과 대기 상태에 관계없이 동작한다.
 - **즉시 끄지 않는다.** `shutdown /s /t <유예>` (`OCR_WORKER_BATTERY_GRACE_SEC`, 기본 120초)로 예약해 진행 중인 job이 결과를 올릴 시간을 주고, 그 사이 `shutdown /a`로 취소할 수 있다
 - **한 번 예약하면 다시 걸지 않는다.** 유예 동안 재예약하면 사용자가 `shutdown /a`로 취소해도 다음 확인에서 되살아난다. 단 예약 명령 자체가 실패하면 플래그를 되돌려 재시도한다
 - **기존 예약이 있으면 지우고 건다.** Windows는 예약 종료를 하나만 허용해서, `server-ocr_shutdown.bat`의 시간 예약이 걸려 있으면 `shutdown /s`가 1190으로 실패한다. 그러면 긴 타이머 아래에서 배터리 보호가 무력화되므로 먼저 `shutdown /a`를 부르고(예약이 없어서 실패하면 무시) 예약한다. 배터리 쪽이 더 급하므로 대체가 맞다
@@ -906,23 +884,11 @@ job에 나올 수 없으므로 경고로 남긴다.
 12초 간격의 두 번째 이미지가 그렇게 실패했다). 재연결 한 번이면 끝나는 문제다. 두 번 다
 실패하면 그 이미지만 버린다 - 한 장 때문에 포스트 전체의 OCR을 잃지 않는다.
 
-**요청·응답 서명 (스킴 OCR1)**: 브로커와 주고받는 모든 호출에 서명이 붙는다. 공유 비밀
-(`OCR_BROKER_SECRET`) 자체는 회선을 지나지 않고 요청에 대한 HMAC-SHA256 서명만 나가므로, 정적
-토큰과 달리 경로 위의 관찰자가 주워 재사용할 것이 없다. 응답에 붙는 `X-Ocr-Signature`는 **그
-요청의 nonce에 묶여** 있어서, 포트만 차지한 프로그램(`/health` handshake를 위조한 경우 포함)을
-첫 실호출에서 걸러낸다. 형식은 브로커·확장과 동일하며 `brokerFetch` 위 주석에 명시돼 있다 -
-리포가 다른 별개 배포물이라 코드로 공유할 수 없으니 어긋나면 안 된다. **양쪽 시계가 NTP로
-맞아야 한다**(±2분).
-서명 검증 실패는 본문을 신뢰하지 않고 HTTP 상태·서명 헤더 유무·본문 바이트 수만 오류에
-담는다. 그래야 브로커가 아닌 중간 장치의 무서명 오류 응답과 서명은 있으나 검증이 틀린
-응답을 다음 발생 시 구분할 수 있다. `verifyBroker()`·claim·결과 업로드의 오류 로그는
-`summarizeAnalysisError()`로 중첩 원인까지 한 줄에 남겨 `fetch failed` 뒤의 시스템 오류를
-확인한다. 서명이 검증되지 않은 응답의 HTTP 상태는 `BrokerError.status`로 인정하지 않으므로
-가짜 409가 이미 완료된 작업으로 처리되지 않는다.
+**요청·응답 서명**. `broker-socket.js`는 OCR1 HMAC-SHA256으로 요청 메서드·경로·시각·nonce·전송 본문 해시를 서명한다. 응답은 요청 nonce, 푸시 이벤트는 연결 nonce와 본문 해시를 검증한다. 현재 연결에서 종류별 순번이 증가한 이벤트만 처리한다. 양쪽 시각 오차는 2분 이내여야 한다.
 
 **Env**: `OCR_BROKER_URL`(코드 기본 `http://localhost:3100`. `server-ocr.bat`은 미설정 시 EC2 브로커
 주소를, `server-ocr_local.bat`은 `http://127.0.0.1:3100`을 넣는다), `OCR_BROKER_SECRET`(**필수**),
-`OCR_WORKER_INTERVAL_MS`(60000), `OCR_WORKER_ID`. 워커는 `scripts/shared-secret.cjs`로 키를 읽는다. 프로세스 환경 변수가 없으면 VoiceAnalyzer 또는 브로커 설치가 만든 같은 사용자 키를 사용하며, 실행 시 키를 생성하지 않는다.
+`OCR_WORKER_ID`. `scripts/shared-secret.cjs`는 환경 변수가 없으면 같은 사용자의 키를 읽는다. 워커에서 키를 자동 생성하지 않는다.
 
 브로커는 모든 인터페이스에서 듣고 접속 제한은 방화벽(네트워크 방화벽 + 호스트 방화벽)이 이
 노트북의 출발지 IP로 건다. 따라서 `OCR_BROKER_URL`은 `http://<브로커 머신 주소>:3100`이 된다.

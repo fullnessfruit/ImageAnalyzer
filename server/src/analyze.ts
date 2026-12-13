@@ -3,15 +3,17 @@
  */
 
 import path from "path";
-import { getGallery, l2normalize, Kind } from "./db";
+import fs from "node:fs/promises";
+import { getDB, getGallery, l2normalize, Kind } from "./db";
 import { checkCancellation } from "./job-cancellation";
 import { performOCR, SearchList, OcrResult } from "./ocr";
-import { matchGallery, scoreEntry } from "./matching";
+import { cosineSimilarity, matchGallery, scoreEntry } from "./matching";
 import { collectCandidate, CandidateConfig } from "./candidates";
 
 /** 후보 크롭이 쌓이는 곳. server/src 와 server/dist 어느 쪽에서 실행해도 프로젝트 루트를 가리킨다. */
 const DATA_DIR = path.resolve(__dirname, "..", "..", "data");
 import {
+  alignedRegisteredFace,
   loadRaw,
   detectFaces,
   redetectSmallFace,
@@ -119,7 +121,36 @@ export interface AnalyzeResult {
   _elapsedMs: number;
 }
 
-/** 승인된 얼굴마다 두 모델의 참조가 있어야 같은 이름을 독립적으로 확인할 수 있다. */
+// Older approved galleries can predate the independent verifier model.
+// Only derive a reference from the local approved image if the primary
+// model reproduces its stored embedding. Never change the user's gallery.
+export async function prepareFaceVerifier(): Promise<void> {
+  if (!hasArcFace() || !hasFaceVerifier()) return assertFaceVerifierReady();
+  const db = getDB();
+  const rows = db.prepare(`
+    SELECT p.name, p.image_path, p.embedding FROM embeddings p
+    WHERE p.kind='face' AND p.space='arcface' AND p.auto=0
+      AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.kind='face-verifier' AND e.image_path=p.image_path)
+  `).all() as {name: string; image_path: string; embedding: Uint8Array}[];
+  const root = path.resolve(DATA_DIR, "faces") + path.sep;
+  const put = db.prepare("INSERT OR REPLACE INTO temp.derived_verifiers VALUES (?, ?, ?, ?)");
+  for (const row of rows) {
+    const filename = path.resolve(DATA_DIR, "..", row.image_path);
+    const fail = () => new Error("Cannot verify the original approved face. Check the gallery and run npm run register:faces.");
+    if (!filename.startsWith(root) || !(await fs.realpath(filename)).startsWith(root)) throw fail();
+    const aligned = await alignedRegisteredFace(await fs.readFile(filename));
+    if (!aligned) throw fail();
+    const primary = await extractFaceEmbedding(aligned);
+    const original = new Float32Array(Uint8Array.from(row.embedding).buffer);
+    if (!primary || primary.length !== original.length || !(cosineSimilarity(primary, original) >= 0.99999)) throw fail();
+    const secondary = await extractFaceVerifierEmbedding(aligned);
+    if (!secondary) throw fail();
+    put.run(row.image_path, row.name, row.embedding, Buffer.from(secondary.buffer, secondary.byteOffset, secondary.byteLength));
+  }
+  assertFaceVerifierReady();
+}
+
+/** Every approved primary reference needs an independent verifier. */
 export function assertFaceVerifierReady(): void {
   const primary = getGallery("face", "arcface");
   if (primary.length === 0) return;

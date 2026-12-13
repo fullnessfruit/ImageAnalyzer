@@ -6,7 +6,7 @@ identification. Full-text extraction, scene understanding, silhouette identifica
 full-body ReID are explicitly out of scope.
 
 ## Tech Stack
-- **Server**: Node.js + TypeScript (Express, onnxruntime-node, sharp, better-sqlite3). No Python.
+- The C++20 engine runs ONNX sessions, tensor conversion, CTC scoring and gallery matching. Node.js 24+ and TypeScript manage the worker, image regions, Sharp, the HTTP API and `node:sqlite`.
 - **OCR**: PaddleOCR DBNet detection + multilingual PP-OCRv5 mobile (`v5`), Japanese (`ja`), and Korean (`ko`) CTC recognition, ONNX
 - **Vision**: InsightFace SCRFD + ArcFace R50 / GlintR100 (real faces), deepghs YOLOv8 detectors + CCIP (anime),
   SmilingWolf WD-Tagger v3 (character names + clothing tags)
@@ -19,7 +19,7 @@ server.bat                           # Windows full-analysis broker worker
 server_local.bat                     # Full worker against the local broker
 server_shutdown.bat                  # Full worker with timed Windows shutdown
 npm run server:ocr                   # HTTP server, OCR only (no vision models). Manual curl API; no .bat launcher
-npm run worker                       # Poll the OCR broker instead of serving HTTP. server-ocr.bat on Windows
+npm run worker                       # Outbound OCR worker. Use server-ocr.bat on Windows
 npm run dev                          # Dev mode with auto-reload
 npm run register:all                 # Register face + character + costume galleries
 npm run candidates -- --list         # Review collected crops that are waiting for approval
@@ -41,11 +41,7 @@ takes `--promote <kind> <name>` and `--clear [kind] [name]`, where kind is `face
 - **OCR-only mode** (`--ocr-only` / `IMAGEANALYZER_OCR_ONLY=1`) skips downloading and loading
   the seven vision models. Detectors are null-safe, so `analyzeImage` still runs and simply
   returns empty faces/characters/costumes.
-- **Worker mode** (`npm run worker`) reverses the direction: instead of serving HTTP it polls
-  a broker for jobs. The Chrome extension runs on a public host and this runs behind NAT, so
-  the extension cannot call in. Default worker mode is OCR only and does not open the gallery DB;
-  `server.bat` starts full image analysis with `--all`. Jobs carry image URLs, not bytes, and the
-  worker downloads them over its own connection.
+- `npm run worker` opens an authenticated outbound session. It prefers WebTransport and retains TCP or WebSocket when QUIC is unavailable. The worker waits for events, reports results immediately and applies queue deltas. `server.bat` enables full analysis. OCR-only mode leaves the gallery closed.
 - **OCR is keyword spotting, not reading.** Search strings are scored directly against the CTC
   probability lattice; there is no full-text assembly and no substring comparison. Per-position
   alternative character sets absorb kana/width/case variation and OCR confusions.
@@ -77,7 +73,8 @@ takes `--promote <kind> <name>` and `--clear [kind] [name]`, where kind is `face
 - `config.json`: thresholds, margins, OCR settings, character name aliases, candidate collection limits
 - `searchStrings.tsv`: one list per line; tab-separated parts are AND, lines are OR
 - `server/src/ocr.ts`: detection, strip building, batched recognition, CTC keyword scoring
-- `server/src/inference.ts`: all ONNX inference (SCRFD, ArcFace R50 / GlintR100, anime detectors, CCIP, WD-Tagger)
+- `server/native/` holds the C++ Node-API module. Rebuild it with `npm run build:native` after changing native sources.
+- `server/src/native-runtime.ts` loads sessions and cancels active inference. `server/src/inference.ts` prepares regions and decodes model outputs.
 - `server/src/analyze.ts`: orchestration shared by the server and the CLI
 - `server/src/matching.ts`: centroid + max scoring with margin rejection
 - `server/src/candidates.ts`: candidate crop collection, dedup, and per-name caps
@@ -85,7 +82,7 @@ takes `--promote <kind> <name>` and `--clear [kind] [name]`, where kind is `face
   review queue; `kind` × `space` keeps embedding spaces from being compared
 - `server/src/model-downloader.ts`: HuggingFace redirect handling and GlintR100 checksum verification
 - `server/src/index.ts`: HTTP layer only
-- `server/src/worker.ts`: broker-polling mode for running behind NAT
+- `server/src/worker.ts` handles assigned jobs. `worker-connection.js` and `broker-socket.js` handle persistent transport and reconnection.
 - `server/src/config.ts`: config.json loader shared by the server, the CLI and the worker
 - `server/src/analysis-log.ts`: persistent per-image UTC request and result logs in `log/`
 

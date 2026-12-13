@@ -21,16 +21,13 @@ import { initDB, isImageRegistered, insertEmbedding, countEmbeddings, Kind, Spac
 import { ensureModelsDownloaded } from "../server/src/model-downloader";
 import {
   loadModels,
-  loadRaw,
-  detectFaces,
+  alignedRegisteredFace,
   detectAnimeFaces,
   detectAnimePersons,
   detectionsInside,
-  alignFace,
   extractFaceEmbedding,
   extractFaceVerifierEmbedding,
   hasFaceVerifier,
-  faceQualityOk,
   extractCcipEmbedding,
   runTagger,
   cropRegion,
@@ -55,25 +52,6 @@ interface KindSpec {
 function largest(dets: Detection[]): Detection | null {
   if (dets.length === 0) return null;
   return dets.reduce((a, b) => (a.box[2] * a.box[3] >= b.box[2] * b.box[3] ? a : b));
-}
-
-async function alignedRegisteredFace(buffer: Buffer): Promise<Buffer | null> {
-  const faces = await detectFaces(buffer);
-  const best = largest(faces);
-  if (!best) {
-    console.warn(`  no face detected`);
-    return null;
-  }
-  if (!best.landmarks) {
-    console.warn(`  no landmarks - 정합 불가라 등록하지 않는다`);
-    return null;
-  }
-  if (!faceQualityOk(best)) {
-    console.warn(`  low quality face - box: ${best.box.map(Math.round).join(",")}`);
-    return null;
-  }
-  const raw = await loadRaw(buffer);
-  return alignFace(raw, best.landmarks);
 }
 
 async function extractFace(buffer: Buffer): Promise<Float32Array | null> {

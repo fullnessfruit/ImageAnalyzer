@@ -6,7 +6,7 @@
  * 애초에 조회되지 않도록 스키마 수준에서 막는다.
  */
 
-import Database from "better-sqlite3";
+import { DatabaseSync } from "node:sqlite";
 import path from "path";
 import fs from "fs";
 
@@ -15,12 +15,14 @@ export type Kind = "face" | "face-verifier" | "character" | "costume";
 /** 임베딩을 만든 모델. 같은 space끼리만 비교 가능하다. */
 export type Space = "arcface" | "glintr100" | "ccip" | "wdtag";
 
-let db: Database.Database;
+let db: DatabaseSync;
 
-export function initDB(dbDir: string): Database.Database {
+export function initDB(dbDir: string): DatabaseSync {
   fs.mkdirSync(dbDir, { recursive: true });
   const dbPath = path.join(dbDir, "embeddings.db");
-  db = new Database(dbPath);
+  if (db?.isOpen) db.close();
+  db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout=5000");
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS embeddings (
@@ -35,6 +37,13 @@ export function initDB(dbDir: string): Database.Database {
       UNIQUE (kind, image_path)
     );
     CREATE INDEX IF NOT EXISTS idx_embeddings_lookup ON embeddings (kind, space);
+
+    CREATE TEMP TABLE derived_verifiers (
+      image_path TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      original BLOB NOT NULL,
+      embedding BLOB NOT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS candidates (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,7 +63,7 @@ export function initDB(dbDir: string): Database.Database {
   return db;
 }
 
-export function getDB(): Database.Database {
+export function getDB(): DatabaseSync {
   if (!db) throw new Error("Database not initialized. Call initDB first.");
   return db;
 }
@@ -88,11 +97,8 @@ export interface GalleryEntry {
   centroid: Float32Array;
 }
 
-/**
- * better-sqlite3의 Buffer는 공용 풀의 뷰라 byteOffset이 4바이트 정렬이라는 보장이 없다.
- * ArrayBuffer.slice로 0-오프셋 복사본을 만들어야 Float32Array 생성이 안전하다.
- */
-function bufferToFloat32(buf: Buffer): Float32Array {
+// Copy the exact SQLite BLOB range to its own aligned array before reading floats.
+function bufferToFloat32(buf: Uint8Array): Float32Array {
   return new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
 }
 
@@ -107,9 +113,15 @@ export function l2normalize(v: Float32Array): Float32Array {
 }
 
 export function getGallery(kind: Kind, space: Space): GalleryEntry[] {
+  const extra = kind === "face-verifier" && space === "glintr100" ? `
+    UNION ALL SELECT d.name, d.embedding FROM temp.derived_verifiers d
+      JOIN embeddings p ON p.image_path=d.image_path AND p.name=d.name AND p.embedding=d.original
+      WHERE p.kind='face' AND p.space='arcface' AND p.auto=0
+        AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.kind='face-verifier' AND e.image_path=d.image_path)
+  ` : "";
   const rows = getDB()
-    .prepare(`SELECT name, embedding FROM embeddings WHERE kind = ? AND space = ?`)
-    .all(kind, space) as { name: string; embedding: Buffer }[];
+    .prepare(`SELECT name, embedding FROM embeddings WHERE kind = ? AND space = ?` + extra)
+    .all(kind, space) as { name: string; embedding: Uint8Array }[];
 
   const byName = new Map<string, Float32Array[]>();
   for (const row of rows) {
@@ -164,7 +176,7 @@ export interface CandidateRow {
 export function getCandidateVectors(kind: Kind, name: string): Float32Array[] {
   const rows = getDB()
     .prepare(`SELECT embedding FROM candidates WHERE kind = ? AND name = ?`)
-    .all(kind, name) as { embedding: Buffer }[];
+    .all(kind, name) as { embedding: Uint8Array }[];
   return rows.map((r) => l2normalize(bufferToFloat32(r.embedding)));
 }
 
@@ -199,7 +211,7 @@ export function listCandidates(kind?: Kind, name?: string): CandidateRow[] {
   if (name) { where.push("name = ?"); args.push(name); }
   const sql = `SELECT id, kind, name, file_path, score, source, created_at FROM candidates
                ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY kind, name, score DESC`;
-  return getDB().prepare(sql).all(...args) as CandidateRow[];
+  return getDB().prepare(sql).all(...args) as unknown as CandidateRow[];
 }
 
 export function deleteCandidateByPath(filePath: string): void {
@@ -212,5 +224,5 @@ export function deleteCandidates(kind?: Kind, name?: string): number {
   if (kind) { where.push("kind = ?"); args.push(kind); }
   if (name) { where.push("name = ?"); args.push(name); }
   const sql = `DELETE FROM candidates ${where.length ? "WHERE " + where.join(" AND ") : ""}`;
-  return getDB().prepare(sql).run(...args).changes;
+  return Number(getDB().prepare(sql).run(...args).changes);
 }

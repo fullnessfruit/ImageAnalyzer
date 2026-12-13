@@ -10,7 +10,7 @@
  *  - wd-tagger                           : 캐릭터 이름(제로샷) + 의류 태그(의상 표현)
  */
 
-import * as ort from "onnxruntime-node";
+import * as ort from "./native-runtime";
 import sharp from "sharp";
 import fs from "fs";
 import path from "path";
@@ -256,15 +256,7 @@ async function letterbox(
 
 /** HWC uint8 → NCHW float32. */
 function toNCHW(data: Buffer, size: number, scale: number, mean: number[], std: number[]): Float32Array {
-  const px = size * size;
-  const out = new Float32Array(3 * px);
-  for (let c = 0; c < 3; c++) {
-    const base = c * px;
-    for (let i = 0; i < px; i++) {
-      out[base + i] = (data[i * 3 + c] * scale - mean[c]) / std[c];
-    }
-  }
-  return out;
+  return ort.inputPixels(data, size, size, scale, mean, std);
 }
 
 // ============================================================
@@ -442,6 +434,26 @@ function estimateSimilarity(src: number[][], dst: number[][]): { a: number; b: n
   return { a, b, tx: mx2 - a * mx + b * my, ty: my2 - b * mx - a * my };
 }
 
+// Registration and legacy gallery checks must apply the same face alignment.
+export async function alignedRegisteredFace(buffer: Buffer): Promise<Buffer | null> {
+  const faces = await detectFaces(buffer);
+  const best = faces.length ? faces.reduce((a, b) => a.box[2] * a.box[3] >= b.box[2] * b.box[3] ? a : b) : null;
+  if (!best) {
+    console.warn(`  no face detected`);
+    return null;
+  }
+  if (!best.landmarks) {
+    console.warn(`  no landmarks - cannot align face`);
+    return null;
+  }
+  if (!faceQualityOk(best)) {
+    console.warn(`  low quality face - box: ${best.box.map(Math.round).join(",")}`);
+    return null;
+  }
+  const raw = await loadRaw(buffer);
+  return alignFace(raw, best.landmarks);
+}
+
 /**
  * 랜드마크로 얼굴을 ArcFace 템플릿에 워프한다. 출력 픽셀에서 원본을 역방향으로
  * 이중선형 샘플링하므로 회전·스케일이 정확히 반영된다.
@@ -487,26 +499,12 @@ export function alignFace(raw: RawImage, landmarks: number[]): Buffer {
 
 /** 두 얼굴 모델은 같은 RGB 112×112 정합 이미지와 입력 정규화를 사용한다. */
 function faceTensor(aligned: Buffer, flip: boolean): ort.Tensor {
-  const px = ARCFACE_SIZE * ARCFACE_SIZE;
-  const arr = new Float32Array(3 * px);
-  for (let y = 0; y < ARCFACE_SIZE; y++) {
-    for (let x = 0; x < ARCFACE_SIZE; x++) {
-      const sx = flip ? ARCFACE_SIZE - 1 - x : x;
-      const si = (y * ARCFACE_SIZE + sx) * 3;
-      const di = y * ARCFACE_SIZE + x;
-      for (let c = 0; c < 3; c++) arr[c * px + di] = (aligned[si + c] - 127.5) / 127.5;
-    }
-  }
+  const arr = ort.inputPixels(aligned, ARCFACE_SIZE, ARCFACE_SIZE, 1, [127.5,127.5,127.5], [127.5,127.5,127.5], flip ? ort.MIRROR : 0);
   return new ort.Tensor("float32", arr, [1, 3, ARCFACE_SIZE, ARCFACE_SIZE]);
 }
 
 function normalizedFaceVector(v: Float32Array): Float32Array {
-  let s = 0;
-  for (let i = 0; i < v.length; i++) s += v[i] * v[i];
-  s = Math.sqrt(s) || 1;
-  const out = new Float32Array(v.length);
-  for (let i = 0; i < v.length; i++) out[i] = v[i] / s;
-  return out;
+  return ort.native.normalize(v);
 }
 
 /** 원본과 좌우반전 임베딩을 각각 정규화한 뒤 평균해 포즈 편향을 줄인다. */
@@ -712,13 +710,7 @@ async function runTaggerRaw(imageBuffer: Buffer): Promise<Float32Array | null> {
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  const px = wdSize * wdSize;
-  const input = new Float32Array(px * 3);
-  for (let i = 0; i < px; i++) {
-    input[i * 3 + 0] = data[i * 3 + 2]; // B
-    input[i * 3 + 1] = data[i * 3 + 1]; // G
-    input[i * 3 + 2] = data[i * 3 + 0]; // R
-  }
+  const input = ort.inputPixels(data, wdSize, wdSize, 1, [0,0,0], [1,1,1], ort.BGR | ort.CHANNELS_LAST);
 
   const results = await wdTaggerSession.run({
     [wdTaggerSession.inputNames[0]]: new ort.Tensor("float32", input, [1, wdSize, wdSize, 3]),

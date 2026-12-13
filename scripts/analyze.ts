@@ -14,7 +14,7 @@ import { initDB } from "../server/src/db";
 import { ensureModelsDownloaded } from "../server/src/model-downloader";
 import { initOCR, parseSearchLists } from "../server/src/ocr";
 import { loadModels } from "../server/src/inference";
-import { analyzeImage } from "../server/src/analyze";
+import { analyzeImage, prepareFaceVerifier } from "../server/src/analyze";
 import { loadConfig } from "../server/src/config";
 import { appendAnalysisLog } from "../server/src/analysis-log";
 
@@ -37,6 +37,7 @@ async function main() {
   await ensureModelsDownloaded(path.join(PROJECT_ROOT, "models"));
   initDB(path.join(PROJECT_ROOT, "db"));
   await loadModels(path.join(PROJECT_ROOT, "models"));
+  await prepareFaceVerifier();
   await initOCR(path.join(PROJECT_ROOT, "models"));
 
   const ssPath = path.join(PROJECT_ROOT, "searchStrings.tsv");
