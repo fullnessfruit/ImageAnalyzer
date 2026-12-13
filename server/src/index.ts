@@ -29,7 +29,7 @@ import { initDB, countEmbeddings } from "./db";
 import { ensureModelsDownloaded } from "./model-downloader";
 import { initOCR, parseSearchLists, isOcrReady } from "./ocr";
 import { loadModels, hasArcFace, hasFaceVerifier, hasCcip, hasWdTagger } from "./inference";
-import { analyzeImage, assertFaceVerifierReady } from "./analyze";
+import { analyzeImage, prepareFaceVerifier } from "./analyze";
 import { loadConfig, PROJECT_ROOT } from "./config";
 import { appendAnalysisLog } from "./analysis-log";
 
@@ -57,7 +57,7 @@ async function main() {
   // 비전 세션을 만들지 않는다. 탐지기는 세션이 없으면 빈 배열을 돌려주도록 되어 있어
   // analyzeImage는 그대로 통과하고 비전 결과 배열만 비게 된다.
   if (!OCR_ONLY) await loadModels(MODELS_DIR);
-  if (!OCR_ONLY) assertFaceVerifierReady();
+  if (!OCR_ONLY) await prepareFaceVerifier();
   await initOCR(MODELS_DIR);
 
   if (!OCR_ONLY) {

@@ -28,8 +28,11 @@ async function main() {
 
   while (!stop.signal.aborted) {
     try {
-      const buildCode = service === 'status' ? 0 :
-        await run(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', 'server/tsconfig.json']);
+      let buildCode = service === 'status' ? 0 :
+        await run(process.execPath, ['server/native/build.cjs', '--if-missing']);
+      if (stop.signal.aborted) break;
+      if (service !== 'status' && !buildCode)
+        buildCode = await run(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', 'server/tsconfig.json']);
       if (stop.signal.aborted) break;
       const code = buildCode || await run(service === 'status' ? process.execPath : runtimePath(), [entries[service], ...args]);
       if (stop.signal.aborted) break;

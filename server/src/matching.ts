@@ -11,19 +11,9 @@
 
 import { GalleryEntry } from "./db";
 
-export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
-  if (a.length !== b.length) return 0;
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  const denom = Math.sqrt(na) * Math.sqrt(nb);
-  return denom > 0 ? dot / denom : 0;
-}
+import { native } from "./native-runtime";
+
+export const cosineSimilarity = native.cosine;
 
 export interface MatchResult {
   name: string;
@@ -41,14 +31,7 @@ export interface MatchResult {
 export type ScoreMode = "hybrid" | "max";
 
 export function scoreEntry(query: Float32Array, entry: GalleryEntry, mode: ScoreMode): number {
-  let maxSim = -1;
-  for (const v of entry.vectors) {
-    const s = cosineSimilarity(query, v);
-    if (s > maxSim) maxSim = s;
-  }
-  if (mode === "max") return maxSim;
-  const centroidSim = cosineSimilarity(query, entry.centroid);
-  return (centroidSim + maxSim) / 2;
+  return native.score(query, entry, mode);
 }
 
 /**
@@ -67,19 +50,8 @@ export function matchGallery(
 ): MatchResult | null {
   if (gallery.length === 0) return null;
 
-  let best = { name: "", score: -1 };
-  let second = -1;
-  for (const entry of gallery) {
-    const s = scoreEntry(query, entry, scoreMode);
-    if (s > best.score) {
-      second = best.score;
-      best = { name: entry.name, score: s };
-    } else if (s > second) {
-      second = s;
-    }
-  }
-
-  const runnerUp = second < 0 ? 0 : second;
+  const { index, score, runnerUp } = native.rank(query, gallery, scoreMode);
+  const best = { name: gallery[index]?.name ?? "", score };
   const margin = best.score - runnerUp;
   const appliedThreshold = typeof threshold === "number" ? threshold : threshold(best.name);
   const passed = best.score >= appliedThreshold && margin >= minMargin;

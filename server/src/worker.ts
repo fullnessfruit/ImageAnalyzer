@@ -1,30 +1,11 @@
 /**
- * OCR 워커 - NAT 안쪽에서 브로커를 당겨 일하는 모드.
- *
- * 왜 이 모드가 있나
- * 크롬 확장은 공인 주소를 가진 **매우 사양이 낮은 머신**에서 돌고 이 프로그램은 집 노트북
- * (NAT 안)에서 돈다. 확장이 노트북을 호출할 수 없으므로 방향을 뒤집는다. 노트북이 브로커
- * (AnnouncementAggregator/ocr-broker)를 주기적으로 당겨 작업을 가져가고 결과를 올린다.
- * HTTP 서버 모드(`npm run server`)는 그대로 남아 있고, 같은 기계에서 부를 수 있을 때 쓴다.
- *
- * Default and OCR-only launchers claim OCR jobs without vision models or a gallery DB.
- * Explicit --all mode also claims image jobs and compares requested registered names.
- * Voice jobs belong to VoiceAnalyzer and are never claimed here.
- *
- * 이미지는 워커가 직접 받는다
- * job에는 URL만 실려 온다. pbs.twimg.com은 공개라 노트북이 자기 회선으로 받으면 되고,
- * 그래야 확장 쪽 머신의 업로드 대역폭과 브로커 용량을 둘 다 쓰지 않는다.
- *
- * 실패해도 job은 사라지지 않는다
- * 결과를 올려야만 브로커가 job을 지운다. 중간에 죽으면 lease가 만료되면서 다음 폴링에
- * 다시 잡힌다. 이미지를 한 장도 받지 못한 경우만 error를 실어 보고를 끝낸다 - 그건 재시도해도
- * 같은 결과이므로 job을 붙잡아 둘 이유가 없다.
+ * The worker opens one outbound, authenticated broker session. OCR and image
+ * claims share a delta cursor. The image bytes are downloaded directly.
  *
  * Env:
  *   OCR_BROKER_URL       브로커 주소. 보통 http://<브로커 머신>:3100
  *   OCR_BROKER_SECRET    요청 서명용 공유 비밀 (필수). 브로커의 OCR_BROKER_SECRET, 확장 팝업의
  *                        "공유 비밀"과 같은 값이어야 한다
- *   OCR_WORKER_INTERVAL_MS  기본 60000
  *   OCR_WORKER_ID        로그·lease 표시용
  */
 
@@ -34,7 +15,6 @@ import { jobSignal, checkCancellation, runCancellable, JobCancelled } from "./jo
 import nodeCrypto from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { gzip as gzipCallback } from "zlib";
 
 import { ensureModelsDownloaded } from "./model-downloader";
 import { initOCR, parseSearchLists, parseKeywordBlocks, performOCR, KeywordBlock } from "./ocr";
@@ -43,19 +23,12 @@ import { appendAnalysisLog, summarizeAnalysisError } from "./analysis-log";
 import { CacheWindow, JobImageCache, TimedImageResultCache } from "./job-image-cache";
 
 const execFileAsync = promisify(execFile);
-const gzip = promisify(gzipCallback);
 
 const MODELS_DIR = path.join(PROJECT_ROOT, "models");
 
 const BROKER_URL = (process.env.OCR_BROKER_URL || "http://localhost:3100").replace(/\/+$/, "");
 const BROKER_SECRET: string = require(path.join(PROJECT_ROOT, "scripts/shared-secret.cjs")).readSecret();
-const INTERVAL_MS = Number(process.env.OCR_WORKER_INTERVAL_MS || 60000);
 const WORKER_ID = process.env.OCR_WORKER_ID || `imageanalyzer-${process.pid}`;
-// Broker requests carry JSON rather than media bytes. Bound connection and body reads so a
-// stalled socket cannot hold the single polling loop forever.
-const BROKER_REQUEST_TIMEOUT_MS = 60000;
-const BROKER_RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
-let brokerAcceptsGzip = false;
 const BROKER_IDLE_LOG_INTERVAL_MS = 10 * 60 * 1000;
 const BROKER_IDLE_CONSOLE_INTERVAL_MS = 60 * 1000;
 // Vision work is opt-in; an OCR-only setting always wins over --all.
@@ -125,155 +98,14 @@ interface Job {
   createdAt: string;
 }
 
-/**
- * 요청 서명 (스킴 OCR1)
- *
- *   Authorization: OCR1 ts=<unix ms>,nonce=<hex>,sig=<hex>
- *   서명 대상: METHOD \n path+query \n ts \n nonce \n sha256hex(body)
- *   sig      = HMAC-SHA256(secret, 위 문자열), hex
- *
- * 비밀값 자체는 회선을 지나지 않고 요청에 대한 서명만 지나간다. 정적 토큰이었다면 경로 위의
- * 관찰자가 그대로 주워 재사용할 수 있다. ts가 가로챈 요청에 만료를 주고, nonce가 그 창 안에서의
- * 재전송을 막는다.
- *
- * 응답에는 `X-Ocr-Signature = HMAC(secret, nonce \n sha256hex(body))`가 붙는다. **이 요청의**
- * nonce에 묶여 있으므로 응답 재전송이 불가능하고, 포트만 차지한 프로그램(/health handshake를
- * 위조한 경우 포함)을 첫 실호출에서 걸러낸다.
- *
- * 이 형식은 브로커(ocr-broker/server.js)와 확장(ocr-queue-client.js)에도 동일하게 있다.
- * 리포가 다른 별개 배포물이라 코드로 공유할 수 없으니 어긋나면 안 된다.
- */
-function sha256Hex(text: string | Buffer): string {
-  return nodeCrypto.createHash("sha256").update(text).digest("hex");
-}
-
-function hmacHex(payload: string): string {
-  return nodeCrypto.createHmac("sha256", BROKER_SECRET).update(payload, "utf8").digest("hex");
-}
-
-/** 브로커가 돌려준 HTTP status를 실은 에러. 호출자가 409를 메시지 파싱 없이 구분한다. */
-type BrokerError = Error & { status?: number };
-
-async function readBrokerBody(response: Response): Promise<Buffer> {
-  const reader = response.body?.getReader();
-  if (!reader) return Buffer.alloc(0);
-  const chunks: Buffer[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, size);
-      size += value.byteLength;
-      if (size > BROKER_RESPONSE_MAX_BYTES) {
-        await reader.cancel();
-        throw new Error("broker response too large (> 8 MiB decoded)");
-      }
-      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-async function brokerFetch(pathname: string, init: RequestInit = {}): Promise<any> {
-  const method = (init.method || "GET").toUpperCase();
-  const bodyText = typeof init.body === "string" ? init.body : "";
-  let body = Buffer.from(bodyText, "utf8");
-  const headers: Record<string, string> = { "Content-Type": "application/json", "Accept-Encoding": "gzip" };
-  if (brokerAcceptsGzip && body.length >= 1024) {
-    const compressed = await gzip(body, { level: 1 });
-    if (body.length - compressed.length >= Math.max(64, Math.ceil(body.length * 0.05))) {
-      body = compressed;
-      headers["Content-Encoding"] = "gzip";
-    }
-  }
-
-  let nonce = "";
-  if (BROKER_SECRET) {
-    const ts = String(Date.now());
-    nonce = nodeCrypto.randomBytes(12).toString("hex");
-    const payload = [method, pathname, ts, nonce, sha256Hex(body)].join("\n");
-    headers["Authorization"] = `OCR1 ts=${ts},nonce=${nonce},sig=${hmacHex(payload)}`;
-  }
-
-  const controller = new AbortController();
-  const timeoutMs = pathname === "/queue/sync" ? 75000 : BROKER_REQUEST_TIMEOUT_MS;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let response: Response;
-  let responseBody: Buffer;
-  try {
-    response = await fetch(`${BROKER_URL}${pathname}`, {
-      ...init,
-      body: init.body === undefined || init.body === null ? undefined : body,
-      headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
-      signal: controller.signal,
-      redirect: "error",
-    });
-    // 응답 헤더만 도착하고 본문이 멈춘 경우에도 다음 폴링으로 넘어가야 한다.
-    responseBody = await readBrokerBody(response);
-  } catch (e) {
-    if (controller.signal.aborted) {
-      const timeoutError = new Error(`broker request timeout after ${timeoutMs}ms - path: ${pathname}`) as Error & { cause?: unknown };
-      timeoutError.cause = e;
-      throw timeoutError;
-    }
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
-
-  // Fetch decodes HTTP gzip before exposing the body. Verify those original JSON
-  // bytes; request signatures instead cover the bytes uploaded on the wire.
-  // /health는 설계상 서명이 없다 (handshake이며 그것으로 아무것도 신뢰하지 않는다).
-  if (BROKER_SECRET && nonce && pathname !== "/health") {
-    const responseSignature = response.headers.get("x-ocr-signature");
-    if (responseSignature !== hmacHex(`${nonce}\n${sha256Hex(responseBody)}`)) {
-      // An unsigned gateway error and a signed response with the wrong key need different
-      // diagnoses. Do not trust the unverified body or treat its HTTP status as a BrokerError.
-      throw new Error(`response signature mismatch - path: ${pathname}, httpStatus: ${response.status}, signature: ${responseSignature ? "present" : "missing"}, bodyBytes: ${responseBody.length}`);
-    }
-    brokerAcceptsGzip = (response.headers.get("accept-encoding") || "").split(",").some(value => value.trim().toLowerCase() === "gzip");
-  }
-
-  const text = responseBody.toString("utf8");
-  if (!response.ok) {
-    const err = new Error(`HTTP ${response.status}${text ? ` ${text.slice(0, 200)}` : ""}`) as BrokerError;
-    err.status = response.status;
-    throw err;
-  }
-
-  return JSON.parse(text);
-}
-
-/**
- * 기동 시 상대가 정말 브로커인지 확인한다.
- *
- * 포트를 쥐고 있는 것과 브로커인 것은 다르다. 다른 프로그램이 그 포트를 잡고 있으면 claim이
- * 매번 빈 응답처럼 보여 "할 일이 없다"와 구분되지 않고, 워커는 영원히 조용히 놀게 된다.
- *
- * 두 실패를 구분한다:
- *  - 닿지 않음 → 경고만. 브로커가 아직 안 떴을 수 있으므로 계속 폴링한다
- *  - 닿았는데 브로커가 아님 → 설정이 틀린 것이고 폴링해도 낫지 않으므로 즉시 종료한다
- */
-async function verifyBroker(): Promise<void> {
-  let health: any;
-  try {
-    health = await brokerFetch("/health");
-  } catch (e: any) {
-    console.warn(`Broker not reachable yet - broker: ${BROKER_URL}, error: ${summarizeAnalysisError(e)} (계속 폴링한다. 브로커가 아직 안 떴거나 방화벽이 막고 있을 수 있다)`);
-    return;
-  }
-
-  if (health?.service !== "ocr-broker") {
-    console.error(`Not the OCR broker - broker: ${BROKER_URL}, service: ${health?.service ?? "none"} (다른 프로그램이 이 포트를 잡고 있다. OCR_BROKER_URL과 브로커 포트를 확인할 것)`);
-    process.exit(1);
-  }
-
-  console.log(`Broker verified - broker: ${BROKER_URL}, protocol: ${health.protocol}, jobs: ${health.jobs}, results: ${health.results}`);
-}
-
 const queue = new WorkerQueue<Job>();
 const kinds = FULL_MODE ? ["ocr", "image"] : ["ocr"];
+const { WorkerConnection } = require("./worker-connection");
+const connection = new WorkerConnection(BROKER_URL, BROKER_SECRET, kinds,
+  () => recordBrokerClaimFailure(new Error("Broker connection offline")));
+function brokerFetch(path: string, init: RequestInit = {}): Promise<any> {
+  return connection.request(path, init);
+}
 
 function claimRequest() {
   const cacheKeys = [...ocrResultCache.probeKeys(64), ...visionResultCache.probeKeys(64)];
@@ -620,7 +452,6 @@ async function tick(): Promise<void> {
   try {
     job = await claimJob();
   } catch (e: any) {
-    // 브로커가 꺼져 있거나 네트워크가 끊긴 상태. 다음 폴링에서 자연히 복구된다.
     recordBrokerClaimFailure(e);
     console.warn(`Claim failed - broker: ${BROKER_URL}, error: ${summarizeAnalysisError(e)}`);
     return;
@@ -628,7 +459,6 @@ async function tick(): Promise<void> {
 
   recordBrokerClaimSuccess(job);
 
-  // 큐가 비면 한 번만 상태를 내고, 이후 콘솔과 파일에 각각 드문 heartbeat를 남긴다.
   while (job) {
     console.log(`Job started - time: ${new Date().toISOString()}, workerId: ${WORKER_ID}, jobId: ${job.jobId}, kind: ${job.kind || "ocr"}, images: ${job.imageUrls.length}, postUrl: ${job.postUrl}`);
     const startedAt = Date.now();
@@ -808,31 +638,33 @@ async function checkBatteryAndMaybeShutdown(): Promise<void> {
 }
 
 async function main() {
-  console.log(`Initializing ${FULL_MODE ? "OCR/image" : "OCR"} worker - broker: ${BROKER_URL}, intervalMs: ${INTERVAL_MS}, workerId: ${WORKER_ID}, auth: ${BROKER_SECRET ? "OCR1 signed" : "none"}`);
+  console.log("Initializing worker - broker: " + BROKER_URL + ", workerId: " + WORKER_ID);
   console.log(
     BATTERY_SHUTDOWN_PERCENT > 0
       ? `Battery shutdown armed - threshold: ${BATTERY_SHUTDOWN_PERCENT}%, checkMs: ${BATTERY_CHECK_MS}, graceSec: ${BATTERY_SHUTDOWN_GRACE_SEC} (방전 중일 때만)`
       : "Battery shutdown disabled - set OCR_WORKER_BATTERY_SHUTDOWN_PERCENT to arm it",
   );
 
-  // 모델 로드 전에 확인한다. 주소가 틀렸으면 ONNX를 몇 초 들여 올릴 이유가 없다.
-  await verifyBroker();
-
   if (!BROKER_SECRET) throw new Error("OCR_BROKER_SECRET is required");
+  await connection.socket.ensure().catch(() => {});
   await ensureModelsDownloaded(MODELS_DIR, !FULL_MODE);
   if (FULL_MODE) {
     const { initDB } = await import("./db");
     const { loadModels } = await import("./inference");
     initDB(path.join(PROJECT_ROOT, "db"));
     await loadModels(MODELS_DIR);
-    const { assertFaceVerifierReady } = await import("./analyze");
-    assertFaceVerifierReady();
+    const { prepareFaceVerifier } = await import("./analyze");
+    await prepareFaceVerifier();
   }
   await initOCR(MODELS_DIR);
   console.log(`Worker ready - kinds: ${FULL_MODE ? "ocr,image" : "ocr"}`);
 
-  // 폴링 루프와 독립적으로 돈다 - 아래 for(;;)는 한 틱이 밀리면 그만큼 늦어지는데,
-  // 배터리는 그 사이에도 계속 줄기 때문이다. 첫 확인은 즉시.
+  // Local status only. A sleeping worker sends no claims until a work signal arrives.
+  setInterval(() => {
+    if (connection.resume && connection.socket.live && brokerPollState === "connected")
+      recordBrokerClaimSuccess(null);
+  }, BROKER_IDLE_LOG_INTERVAL_MS).unref();
+
   if (BATTERY_SHUTDOWN_PERCENT > 0) {
     void checkBatteryAndMaybeShutdown();
     setInterval(() => {
@@ -840,15 +672,14 @@ async function main() {
     }, BATTERY_CHECK_MS).unref();
   }
 
-  // 겹치지 않게 한 틱이 끝난 뒤에 다음 간격을 잰다. OCR은 장당 수십 초라 setInterval이면
-  // 앞 틱이 끝나기 전에 다음 틱이 겹칠 수 있다.
+  // Coalesce work hints during analysis. An empty claim sleeps until the next signed event.
   for (;;) {
+    await connection.wait();
     try {
       await tick();
     } catch (e: any) {
       console.error(`Tick failed - error: ${e.message}`);
     }
-    await new Promise((resolve) => setTimeout(resolve, INTERVAL_MS));
   }
 }
 

@@ -92,7 +92,7 @@ function printStatus() {
   const job = event.entry.jobId ? `, 작업: ${event.entry.jobId}` : '';
   const post = event.entry.postUrl ? `, 게시물: ${event.entry.postUrl}` : '';
   const error = event.entry.error ? `, 오류: ${String(event.entry.error).replace(/\s+/g, ' ').slice(0, 180)}` : '';
-  const uncertainty = ageSec >= 600 ? ', 최근 기록 없음: 폴링 여부는 확인 필요' : '';
+  const uncertainty = ageSec >= 600 ? ', 최근 기록 없음: 브로커 연결 상태 확인 필요' : '';
   console.log(`[${now.toISOString()}] 워커 상태 - PID: ${log.pid}, 프로세스: ${processStatus}, 마지막 기록: ${describe(event.entry)} (${event.time}, ${ageSec}초 전)${job}${post}${error}${uncertainty}`);
 }
 

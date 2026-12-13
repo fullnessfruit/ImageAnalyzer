@@ -60,7 +60,8 @@ ImageAnalyzer/
 ├── models/                          # ONNX models (auto-downloaded)
 ├── db/embeddings.db                 # SQLite gallery
 ├── log/                             # local analysis request/result logs
-├── server/src/                      # analysis server
+├── server/native/                   # C++20 ONNX, OCR and matching engine
+├── server/src/                      # worker, HTTP API, image regions and registration support
 ├── scripts/                         # registration + diagnostic CLIs
 ├── config.json                      # thresholds, margins, aliases
 └── searchStrings.tsv                # OCR search lists
@@ -71,13 +72,15 @@ Folder name = the name reported by the analyzer. Face references do not need cro
 ## Quick start
 
 ```bash
-npm install
+npm ci
+npm run build
 npm run register:all
 npm run server           # manual HTTP API; the extension uses the broker worker
 ```
 
-After upgrading Node.js on an existing machine, run `npm ci` in this directory before starting
-the server or workers so the native SQLite, ONNX and image-processing packages match the new runtime.
+Use Node.js 24 or later. Run `npm ci` after changing Node.js versions. The worker uses `node:sqlite` for the gallery and loads the pinned ONNX Runtime from `onnxruntime-node`.
+
+Windows x64 ships with the C++20 module. `npm run build` prepares it when missing and compiles the TypeScript layer. To rebuild it from source use `npm run build:native` with the compiler configured in `server/native/build.cjs`. The build checks the header digests in `server/native/headers.json`.
 
 Models (~1.04 GiB) download automatically on first run.
 `server.bat` starts the full broker worker (OCR, faces, characters and costumes); `server_local.bat` selects the local broker at 127.0.0.1:3100. Use `server-ocr.bat` / `server-ocr_local.bat` for OCR only. All workers use the same broker and `OCR_BROKER_SECRET` as VoiceAnalyzer, and open no incoming port. The extension sends its shared target-name list; names exactly match registered data folders. Run the existing registration commands after adding reference images. The manual HTTP API remains available via `npm run server`.
@@ -112,10 +115,7 @@ reports `ocrOnly`.
 npm run worker          # or server-ocr.bat on Windows
 ```
 
-Instead of serving HTTP, this polls a broker for jobs, runs OCR, and posts results back. It
-exists because the caller (a Chrome extension on a public host) cannot reach this machine -
-it sits behind NAT - so the direction is reversed and this side does the pulling. OCR only,
-same as above, and it never opens the gallery DB.
+The worker opens an outbound connection and waits for work events. It authenticates the broker over TCP or WebSocket and uses the signed certificate fingerprint to try WebTransport over QUIC. If UDP is unavailable the authenticated connection stays open. The OCR-only worker leaves the gallery closed.
 
 It calls out to `OCR_BROKER_URL` and signs every request with `OCR_BROKER_SECRET`, so unlike
 the server mode there is nothing to bind and no port to open here. `server-ocr.bat` also arms
@@ -134,15 +134,9 @@ and the full OCR/face/character/costume result. CLI runs record the local `file:
 with `mode: "cli"`, keeping manual tests distinguishable from worker operations. Without an HTTP
 `imageUrl`, the server cannot recover the original URL from uploaded bytes. This field is metadata
 only and is not fetched or verified. Image bytes are not kept.
-Broker workers keep successful OCR and named-image results in memory for 24 hours per exact image URL
-and analysis inputs. A repeat job with the same search list or requested names and settings reuses the
-result without downloading the image. Changed OCR settings or a changed gallery bypass the old entry.
-Cache hits still write request and result log lines with `status: "cached"`; restarting the worker clears
-the cache.
-Workers also write `broker_poll` lines for the first claim, connection failures, recovery, and every
-10 minutes while the queue stays empty. Broker requests time out after 60 seconds, then the worker
-tries again at its next polling interval without a retry limit. A newly started worker prints one
-console line when each job starts and ends, and an idle status line about once per minute.
+Workers reuse successful OCR and named-image results for up to seven days per URL and set of analysis inputs. A new post with the same input extends the deadline from its discovery time. Changes to search terms, names, settings or the gallery invalidate the corresponding entry. Cache hits log `status: "cached"`. Restarting the worker clears its in-memory cache.
+
+The `broker_poll` log records first contact, connection failures, recovery and an idle status every ten minutes. Idle checks read local connection state. After a disconnect the worker retries every minute for ten minutes, every ten minutes up to an hour and hourly thereafter.
 The log files are ignored by Git and are not deleted automatically. For example, search them with
 `rg '"imageUrl":"https://pbs.twimg.com/' log/`.
 
@@ -207,9 +201,7 @@ model must also rank the same person first among registered names.
 For extreme poses, the second threshold is `faceVerifyPose` (0.52), alongside the stricter primary
 margin. Only borderline accepted hits run the second model. This separates the observed wrong face
 (ArcFace 0.5226, GlintR100 0.5583) from a verified small face on merchandise (0.5244, 0.5919)
-without maintaining a gallery of wrong faces. Run `npm run register:faces` once after updating an
-existing installation so the second model has references. If its model or references are missing,
-full-analysis startup fails with a registration instruction instead of silently omitting this check.
+without maintaining a gallery of wrong faces. `npm run register:faces` stores both references. A full worker can derive a missing GlintR100 reference in a temporary SQLite table when the approved local image reproduces its stored ArcFace vector. A missing or changed image stops initialization. The approved rows remain unchanged.
 The `facesWeak` band remains for human review and has no verified genuine sample in the current labels.
 
 | Band | Range | Meaning |
@@ -286,8 +278,8 @@ Git tracks the code, `config.json`, `searchStrings.tsv`, and the sample label do
 
 ## Named image jobs
 
-`npm run worker -- --all` requests OCR and image jobs together and processes one at a time in the broker's oldest-post-first order (receipt time when post time is absent). It does not alternate job kinds. Plain `npm run worker`, `--ocr-only`, or `IMAGEANALYZER_OCR_ONLY=1` consumes only OCR. Image jobs match only requested registered folder names; unknown names are reported in `skippedNames` and weak candidates never trigger an alert. Empty target lists do not run vision inference. The extension handles delivery and deduplication.
+`npm run worker -- --all` receives a queue snapshot, then updates it from deltas. Only jobs leased by the broker run. When the broker links an OCR job to an image job, the worker runs OCR first and discards the sibling on a match. A separate worker receives cancellations through its broker connection. A result upload can also return the next assignment. Plain `npm run worker`, `--ocr-only` and `IMAGEANALYZER_OCR_ONLY=1` enable OCR only. Unregistered targets appear in `skippedNames`. Weak matches do not trigger alerts.
 
-Image/voice jobs share the OCR broker port. Additional jobs expire after one hour on queue I/O (no periodic cleanup timer); OCR retains its 24-hour lifetime. Stopped/OCR-only analyzers do not automatically switch mode or call OpenAI for these jobs.
+OCR, image and voice jobs use the same broker port and default to a seven-day lifetime. The broker removes expired records on queue activity. The extension delivers notifications and suppresses duplicate posts.
 
 The extension sends exclusions for each keyword in OCR `blocks`. An exclusion suppresses that keyword for the current image. Other keywords and matches on other images remain eligible. Per-image results in `log/` record the reason and score. The extension, shared broker, and ImageAnalyzer must all support the `blocks` format.

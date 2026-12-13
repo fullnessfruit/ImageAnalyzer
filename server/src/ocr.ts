@@ -14,7 +14,7 @@
  * 줄끼리는 OR - 한 리스트라도 일치하면 성공.
  */
 
-import * as ort from "onnxruntime-node";
+import * as ort from "./native-runtime";
 import sharp from "sharp";
 import fs from "fs";
 import { getModelPath } from "./model-downloader";
@@ -284,12 +284,7 @@ async function detectAtScale(src: RawSrc, limitSide: number): Promise<TextBox[]>
   const mean = [0.485, 0.456, 0.406];
   const std = [0.229, 0.224, 0.225];
   const pixels = newH * newW;
-  const input = new Float32Array(3 * pixels);
-  for (let c = 0; c < 3; c++) {
-    for (let i = 0; i < pixels; i++) {
-      input[c * pixels + i] = (data[i * 3 + c] / 255.0 - mean[c]) / std[c];
-    }
-  }
+  const input = ort.inputPixels(data, newW, newH, 1, mean, std, ort.DIVIDE_BY_255);
 
   const results = await detSession.run({
     [detSession.inputNames[0]]: new ort.Tensor("float32", input, [1, 3, newH, newW]),
@@ -564,15 +559,8 @@ async function recognizeBatch(model: RecModel, strips: Strip[]): Promise<Lattice
     const input = new Float32Array(group.length * 3 * px);
     group.forEach((idx, b) => {
       const { rgb, width } = strips[idx];
-      const base = b * 3 * px;
-      for (let c = 0; c < 3; c++) {
-        const sourceChannel = model.channelOrder === "bgr" ? 2 - c : c;
-        for (let y = 0; y < REC_HEIGHT; y++) {
-          for (let x = 0; x < width; x++) {
-            input[base + c * px + y * maxW + x] = (rgb[(y * width + x) * 3 + sourceChannel] / 255.0 - 0.5) / 0.5;
-          }
-        }
-      }
+      ort.native.pixels(rgb, input, width, REC_HEIGHT, maxW, b * 3 * px,
+        ort.DIVIDE_BY_255 | (model.channelOrder === "bgr" ? ort.BGR : 0), 1, [0.5,0.5,0.5], [0.5,0.5,0.5]);
     });
 
     const results = await model.session.run({
@@ -728,84 +716,7 @@ async function resizeAndChunkStrips(sources: { buf: Buffer; w: number; h: number
 // CTC lexicon 스코어링
 // ============================================================
 
-const NEG_INF = -1e30;
-
-function logAdd(a: number, b: number): number {
-  if (a === NEG_INF) return b;
-  if (b === NEG_INF) return a;
-  const hi = a > b ? a : b;
-  const lo = a > b ? b : a;
-  return hi + Math.log1p(Math.exp(lo - hi));
-}
-
-/**
- * 격자에서 target이 "어딘가에 나타날" 최대 확률을 CTC forward로 계산한다.
- *
- * 표준 CTC forced alignment는 격자 전체가 정확히 target이어야 하므로,
- * "제1화 大西亜玖璃 출연" 같은 줄에서 "大西亜玖璃"를 찾지 못한다. 그래서 상태 0을
- * "아직 시작 안 함"으로 두고 항상 확률 1로 유지해 앞쪽 임의 문자열을 허용하고,
- * 마지막 글자에 도달한 시점의 최대값을 취해 뒤쪽 임의 문자열도 허용한다.
- *
- * 누적 경로 가중치의 문자당 기하평균과 최고 점수의 종료 타임스텝을 반환한다.
- * 시작 상태를 모든 시점에서 1로 유지해 여러 시작 경로를 합산하므로 점수는
- * 정규화된 확률이 아니며 1을 넘을 수 있다.
- * 전자는 길이가 다른 검색어의 점수를 비교하고, 후자는 가까운 위치의 경쟁 읽기만 대조한다.
- */
-function ctcKeywordScore(lat: Lattice, classIds: number[][]): { score: number; endStep: number } {
-  const L = classIds.length;
-  if (L === 0) return { score: 0, endStep: -1 };
-
-  // 확장 시퀀스: [blank, c1, blank, c2, ..., cL, blank]
-  // 각 실제 위치는 대체 문자 집합을 갖는다. 대표값(첫 원소)은 blank 전이 규칙 비교에 쓴다.
-  const S = 2 * L + 1;
-  const ext: number[][] = new Array(S);
-  const primary = new Int32Array(S);
-  for (let s = 0; s < S; s++) ext[s] = [0];
-  for (let i = 0; i < L; i++) {
-    ext[2 * i + 1] = classIds[i];
-    primary[2 * i + 1] = classIds[i][0];
-  }
-
-  let alpha = new Float64Array(S).fill(NEG_INF);
-  let next = new Float64Array(S);
-  alpha[0] = 0; // 아직 시작 안 함 = 확률 1
-
-  let best = NEG_INF;
-  let endStep = -1;
-  const { data, T, C } = lat;
-
-  for (let t = 0; t < T; t++) {
-    const base = t * C;
-    next.fill(NEG_INF);
-    next[0] = 0; // 앞쪽 임의 문자열 허용
-
-    for (let s = 1; s < S; s++) {
-      let acc = alpha[s];
-      acc = logAdd(acc, alpha[s - 1]);
-      if (s >= 2 && primary[s] !== 0 && primary[s] !== primary[s - 2]) acc = logAdd(acc, alpha[s - 2]);
-      if (acc === NEG_INF) continue;
-
-      // 대체 문자 중 가장 높은 확률을 쓴다. 인식기가 ヶ를 久로 읽어도 매칭이 살아남는다.
-      let p = 0;
-      for (const id of ext[s]) {
-        const v = data[base + id];
-        if (v > p) p = v;
-      }
-      next[s] = acc + Math.log(p > 1e-12 ? p : 1e-12);
-    }
-
-    const tmp = alpha;
-    alpha = next;
-    next = tmp;
-
-    // 마지막 실제 글자에 도달했으면 완성. 뒤에 무엇이 오든 상관없다.
-    if (alpha[S - 2] > best) { best = alpha[S - 2]; endStep = t; }
-    if (alpha[S - 1] > best) { best = alpha[S - 1]; endStep = t; }
-  }
-
-  if (best === NEG_INF) return { score: 0, endStep: -1 };
-  return { score: Math.exp(best / L), endStep };
-}
+const ctcKeywordScore = ort.native.ctc;
 
 /**
  * 검색어를 위치별 클래스 인덱스 집합으로 바꾼다. 어느 위치든 사전에 표현 가능한 문자가
@@ -840,19 +751,7 @@ function foldKana(ch: string): string {
 
 /** Greedy는 긍정 판정에 쓰지 않고, 격자에서 비교할 실제 관측 대체 읽기만 제안한다. */
 function greedyRead(lat: Lattice, model: RecModel): string {
-  const chars: string[] = [];
-  let previous = 0;
-  for (let t = 0; t < lat.T; t++) {
-    let top = 0;
-    let topProb = 0;
-    for (let c = 0; c < lat.C; c++) {
-      const prob = lat.data[t * lat.C + c];
-      if (prob > topProb) { topProb = prob; top = c; }
-    }
-    if (top !== 0 && top !== previous) chars.push(model.classChars[top] ?? "");
-    previous = top;
-  }
-  return chars.join("");
+  return ort.native.greedy(lat).map(index => model.classChars[index] ?? "").join("");
 }
 
 /** 같은 글자 수이면서 가나 표기 통일 후 딱 한 글자만 다른 관측 문자열. */
