@@ -777,6 +777,12 @@ CLI도 실패를 보고한다. `summarizeAnalysisError()`는 원인 체인의 �
 ### server.bat / server_local.bat
 **역할**: 전체 OCR·이미지 브로커 워커 실행. `server.bat`은 작업 디렉터리를 고정하고 OCR_ONLY=0, `--all`로 전체 모드를 명시한다. 기존 환경의 브로커 주소·배터리 임계값은 보존하며 없을 때만 EC2 주소와 25%를 지정한다. `server_local.bat`은 `setlocal` 안에서 127.0.0.1:3100을 지정하고 같은 런처를 부른다. 추가 포트를 열지 않는다.
 
+### 절전 워커 실행 인자
+
+`server_powersave.bat`, `server_local_powersave.bat`, `server_shutdown_powersave.bat`과 `server-ocr_powersave.bat`, `server-ocr_local_powersave.bat`, `server-ocr_shutdown_powersave.bat`은 각각 대응하는 일반 실행 파일에 `--power-save`를 전달한다. 일반 실행 파일에 직접 인자를 줄 수도 있다. `scripts/restart-worker.bat`과 `scripts/supervise-service.cjs`는 재시작할 때 같은 인자를 전달한다. 로컬 주소·배터리 임계값과 2시간 종료 예약은 해당 일반 실행 파일이 정한다. 종료 예약은 워커 재시도 루프 밖에서 한 번만 실행한다.
+
+`server/src/native-runtime.ts`가 시작 인자의 `--power-save` 유무를 한 번 읽고 `powerSaveEnabled`를 모든 모델 세션에 전달한다. `server/native/runtime.cpp`의 `loadModel`이 이 값을 받아 `Task::load`에서 절전 모드에만 `session.force_spinning_stop=1`을 설정한다. 해당 세션의 마지막 동시 추론이 끝나면 내부 스레드가 곧바로 스피닝을 멈춘다. 다음 추론 호출에서는 스피닝을 다시 허용한다. 두 모드 모두 연산 스레드는 4개이며 인자가 없으면 ONNX Runtime 기본 대기 동작을 유지한다. `worker.ts`의 준비 로그가 `powerSave` 값을 표시한다.
+
 ### server_status.bat / scripts/worker-status.cjs
 **역할**: 예약 작업의 콘솔이 보이지 않거나 사용자가 과거 출력 위치에 머물러 있을 때,
 실제 워커의 로컬 분석 기록을 별도 화면에서 보여준다. `server_status.bat`은 작업 디렉터리를
@@ -825,6 +831,8 @@ NAT가 막는 건 *확장 → 노트북* 한 방향이라, 노트북이 브로�
 **검색 리스트는 job이 들고 온 것이 정본이다.** 서버 모드의 multipart `searchStrings`와 같은
 이유 - 워커가 자기 `searchStrings.tsv`를 보면 "목록에 없어서 못 찾음"과 "있는데 못 읽음"이
 구분되지 않아 확장의 미스 보고가 무의미해진다.
+
+`worker-connection.js`의 `connect()`는 최초 접속 전에 `worker-transport.js`의 `prepareTransport()`를 호출한다. Node.js 24 이상에서 프로젝트에 설치된 `quico`를 먼저 읽고, 없으면 `package-lock.json`의 해당 패키지와 의존 항목으로 만든 해시에 맞는 캐시를 찾는다. 둘 다 없으면 `node_modules/.cache/image-analyzer` 아래의 임시 디렉터리에서 해당 패키지들만 `npm ci --ignore-scripts`로 설치한다. 설치가 끝난 디렉터리만 캐시로 공개한다. 패키지 준비는 QUIC 접속 기한 밖에서 수행한다. 실패하면 의존성 오류를 기록하고 TCP 또는 WebSocket을 사용한다. 공유 키는 시작할 때 생성하지 않는다.
 
 `worker-connection.js`는 `broker-socket.js`를 통해 TCP 또는 WebSocket으로 서명된 초기 응답을 받고 인증서 지문을 확인한다. 이후 WebTransport 연결에 성공하면 QUIC으로 전환하고 실패하면 기존 연결을 유지한다. 연결을 잃으면 최초 10분은 1분, 1시간까지는 10분, 이후에는 1시간 간격으로 재접속한다.
 

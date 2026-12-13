@@ -4,6 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { jobSignal } from "./job-cancellation";
 import type { GalleryEntry } from "./db";
 
+export const powerSaveEnabled = process.argv.slice(2).includes("--power-save");
+
 // Keep a running worker's native module separate from the copy updated by git.
 function binding() {
   const dir = path.resolve(__dirname, "..", "native");
@@ -35,7 +37,7 @@ function binding() {
 type NativeModel = {session: object, inputNames:string[], outputNames:string[], shape:number[]};
 type Lattice = {data:Float32Array, T:number, C:number};
 export const native: {
-  load(lib: string, file: string, target: string, threads: number, level:number): {result:Promise<NativeModel>};
+  load(lib: string, file: string, target: string, threads: number, level:number, powerSave: boolean): {result:Promise<NativeModel>};
   run(session: object, data: Float32Array, shape:number[]): {result:Promise<Record<string,Tensor>>, token:object};
   terminate(token:object):void;
   release(session:object):void;
@@ -86,7 +88,7 @@ export class InferenceSession {
     const prepared=opts.optimizedModelFilePath;
     if (!!prepared !== (opts.graphOptimizationLevel==="disabled")) throw new Error("Invalid graph export options");
     const model=await native.load(runtime,path.resolve(file),prepared?path.resolve(prepared):"",
-      opts.intraOpNumThreads??4,opts.logSeverityLevel??2).result;
+      opts.intraOpNumThreads ?? 4, opts.logSeverityLevel ?? 2, powerSaveEnabled).result;
     return new InferenceSession(model);
   }
   async run(inputs:Record<string,Tensor>) {

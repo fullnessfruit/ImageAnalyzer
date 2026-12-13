@@ -91,6 +91,7 @@ struct Task {
   fs::path dll, file, exportTo;
   S error;
   int threads = 4, level = 2;
+  bool powerSaveEnabled = false;
   Dims dims;
   std::vector<Ort::Value> outputs;
   float *input = nullptr;
@@ -106,6 +107,9 @@ struct Task {
     auto &ort = runtime(dll);
     Ort::SessionOptions cfg;
     cfg.SetIntraOpNumThreads(threads);
+    // Keep parallel inference. Stop spinning only after the last active Run returns.
+    if (powerSaveEnabled)
+      cfg.AddConfigEntry("session.force_spinning_stop", "1");
     cfg.SetLogSeverityLevel(level);
     cfg.SetGraphOptimizationLevel(exportTo.empty() ? ORT_ENABLE_ALL
                                                    : ORT_DISABLE_ALL);
@@ -202,14 +206,15 @@ struct Task {
   }
 };
 
-V loadModel(E e, Args a) {
-  auto t = std::make_unique<Task>(e);
-  t->dll = fs::u8path(stringOf(e, a[0]));
-  t->file = fs::u8path(stringOf(e, a[1]));
-  t->exportTo = fs::u8path(stringOf(e, a[2]));
-  t->threads = integer(e, a[3], 64);
-  t->level = integer(e, a[4], 4);
-  return Task::enqueue(std::move(t));
+V loadModel(E env, Args args) {
+  auto task = std::make_unique<Task>(env);
+  task->dll = fs::u8path(stringOf(env, args[0]));
+  task->file = fs::u8path(stringOf(env, args[1]));
+  task->exportTo = fs::u8path(stringOf(env, args[2]));
+  task->threads = integer(env, args[3], 64);
+  task->level = integer(env, args[4], 4);
+  ok(js::get_value_bool(env, args[5], &task->powerSaveEnabled));
+  return Task::enqueue(std::move(task));
 }
 V runModel(E e, Args a) {
   auto t = std::make_unique<Task>(e);
@@ -247,7 +252,7 @@ V release(E e, Args a) {
 }
 NAPI_MODULE_INIT() {
   try {
-    expose<5, loadModel>(env, exports, "load");
+    expose<6, loadModel>(env, exports, "load");
     expose<3, runModel>(env, exports, "run");
     expose<1, release>(env, exports, "release");
     expose<1, terminate>(env, exports, "terminate");

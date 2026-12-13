@@ -35,4 +35,4 @@ if errorlevel 1 (
 )
 echo Shutdown scheduled - seconds: %SHUTDOWN_AFTER_SEC% (cancel: shutdown /a)
 
-call "%~dp0server-ocr.bat"
+call "%~dp0server-ocr.bat" %*

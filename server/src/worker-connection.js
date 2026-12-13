@@ -1,6 +1,7 @@
 'use strict';
 const {Readable} = require('node:stream');
 const {BrokerSocket} = require('./broker-socket');
+const {prepareTransport} = require('./worker-transport');
 
 // Share port 3100 with the management site. After the single HTTP Upgrade
 // handshake both peers send length-prefixed binary frames over the TCP stream.
@@ -42,7 +43,7 @@ class WorkerConnection {
   constructor(base,secret,kinds,onOffline) {
     this.ready=true;
     this.socket=new BrokerSocket(base,secret,{
-      role:'worker',kinds,tcp,webTransport:async()=> (await require('quico').ready).WebTransport,
+      role:'worker',kinds,tcp,
       wake:type=>{
         if(type==='offline')onOffline?.();
         if(type==='work'||type==='connected'){
@@ -52,6 +53,17 @@ class WorkerConnection {
       },
       log:message=>console.log('[Broker] '+message)
     });
+  }
+  async connect() {
+    // Dependency preparation must finish outside the QUIC handshake timeout.
+    try {
+      const WebTransport = await prepareTransport();
+      this.socket.options.webTransport = () => WebTransport;
+    } catch (error) {
+      const reason = String(error.message).split(/\r?\n/)[0];
+      console.warn('[Broker] WebTransport dependency unavailable, trying TCP or WebSocket - ' + reason);
+    }
+    await this.socket.ensure().catch(() => {});
   }
   async wait() {
     if(!this.ready)await new Promise(resolve=>{this.resume=resolve;});

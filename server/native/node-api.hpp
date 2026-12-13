@@ -33,6 +33,7 @@ JS_API(create_string_utf8);
 JS_API(get_value_string_utf8);
 JS_API(create_double);
 JS_API(get_value_double);
+JS_API(get_value_bool);
 JS_API(create_object);
 JS_API(create_array_with_length);
 JS_API(set_named_property);
