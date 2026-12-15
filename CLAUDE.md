@@ -43,7 +43,7 @@ takes `--promote <kind> <name>` and `--clear [kind] [name]`, where kind is `face
 - **OCR-only mode** (`--ocr-only` / `IMAGEANALYZER_OCR_ONLY=1`) skips downloading and loading
   the seven vision models. Detectors are null-safe, so `analyzeImage` still runs and simply
   returns empty faces/facesWeak/characters/charactersWeak/costumes.
-- `npm run worker` opens an authenticated outbound session. It prefers WebTransport and retains TCP or WebSocket when QUIC is unavailable. The worker waits for events, reports results immediately and applies queue deltas. `server.bat` enables full analysis. OCR-only mode leaves the gallery closed.
+- `npm run worker` opens an authenticated outbound session. It prefers direct QUIC (ALPN `aa-stream-v1`) and retains TCP or WebSocket when QUIC is unavailable. The worker waits for events, reports results immediately and applies queue deltas. `server.bat` enables full analysis. OCR-only mode leaves the gallery closed.
 - **OCR is keyword spotting, not reading.** Search strings are scored directly against the CTC
   probability lattice; there is no full-text assembly and no substring comparison. Per-position
   alternative character sets absorb kana/width/case variation and OCR confusions.

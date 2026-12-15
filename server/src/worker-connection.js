@@ -1,7 +1,22 @@
 'use strict';
 const {Readable} = require('node:stream');
 const {BrokerSocket} = require('./broker-socket');
+const {connectQuic} = require('./worker-quic');
 const {prepareTransport} = require('./worker-transport');
+
+function useStream(channel,socket,receive,close,limit) {
+  channel.abort=()=>socket.destroy();
+  socket.once('error',close);
+  socket.once('close',close);
+  channel.send=bytes=>{
+    if(socket.writableLength>limit)throw new Error('Broker stream backpressure');
+    const frame=Buffer.allocUnsafe(bytes.length+4);
+    frame.writeUInt32BE(bytes.length);
+    frame.set(bytes,4);
+    socket.write(frame);
+  };
+  BrokerSocket.readFrames(Readable.toWeb(socket).getReader(),receive,limit).then(close,close);
+}
 
 // Share port 3100 with the management site. After the single HTTP Upgrade
 // handshake both peers send length-prefixed binary frames over the TCP stream.
@@ -20,19 +35,9 @@ function tcp(channel,url,receive,close,limit) {
         socket.destroy();
         return reject(new Error('Invalid broker upgrade'));
       }
-      channel.abort=()=>socket.destroy();
       socket.setNoDelay(true);
-      socket.once('error',close);
-      socket.once('close',close);
       if(head.length)socket.unshift(head);
-      channel.send=bytes=>{
-        if(socket.writableLength>limit)throw new Error('TCP backpressure');
-        const frame=Buffer.allocUnsafe(bytes.length+4);
-        frame.writeUInt32BE(bytes.length);
-        frame.set(bytes,4);
-        socket.write(frame);
-      };
-      BrokerSocket.readFrames(Readable.toWeb(socket).getReader(),receive,limit).then(close,close);
+      useStream(channel,socket,receive,close,limit);
       resolve();
     });
     request.end();
@@ -57,11 +62,15 @@ class WorkerConnection {
   async connect() {
     // Dependency preparation must finish outside the QUIC handshake timeout.
     try {
-      const WebTransport = await prepareTransport();
-      this.socket.options.webTransport = () => WebTransport;
+      const createSocket = await prepareTransport();
+      this.socket.options.quic = async (channel, url, receive, close, limit, pin) => {
+        const stream = await connectQuic(createSocket, channel, url, pin);
+        if (channel.ended) return stream.destroy();
+        useStream(channel, stream, receive, close, limit);
+      };
     } catch (error) {
       const reason = String(error.message).split(/\r?\n/)[0];
-      console.warn('[Broker] WebTransport dependency unavailable, trying TCP or WebSocket - ' + reason);
+      console.warn('[Broker] QUIC dependency unavailable, trying TCP or WebSocket - ' + reason);
     }
     await this.socket.ensure().catch(() => {});
   }
