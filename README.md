@@ -133,7 +133,7 @@ reports `ocrOnly`.
 npm run worker          # or server-ocr.bat on Windows
 ```
 
-The worker opens an outbound connection and waits for work events. It authenticates the broker over TCP or WebSocket and uses the signed certificate fingerprint to try WebTransport over QUIC. If UDP is unavailable the authenticated connection stays open. The OCR-only worker leaves the gallery closed.
+The worker opens an outbound connection and waits for work events. It authenticates the broker over TCP or WebSocket and uses the signed certificate fingerprint to open a direct QUIC stream on the same UDP port number (ALPN `aa-stream-v1`). If UDP is unavailable the authenticated connection stays open. The OCR-only worker leaves the gallery closed.
 
 It calls out to `OCR_BROKER_URL` and signs every request with `OCR_BROKER_SECRET`, so unlike
 the server mode there is nothing to bind and no port to open here. `server-ocr.bat` also arms

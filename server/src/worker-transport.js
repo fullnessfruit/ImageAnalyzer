@@ -13,8 +13,8 @@ async function loadTransport(directory, version) {
   if (!fs.existsSync(path.join(modulePath, 'package.json'))) return null;
   try {
     if (require(path.join(modulePath, 'package.json')).version !== version) return null;
-    const {WebTransport} = await require(modulePath).ready;
-    return typeof WebTransport === 'function' ? WebTransport : null;
+    const {createQuicClientSocket} = await require(modulePath).ready;
+    return typeof createQuicClientSocket === 'function' ? createQuicClientSocket : null;
   } catch (error) {
     console.warn('[Broker] Cannot load local quico - ' + String(error.message).split(/\r?\n/)[0]);
     return null;
@@ -49,7 +49,7 @@ async function prepareTransport() {
   const cached = await loadTransport(target, quico);
   if (cached) return cached;
 
-  console.log('[Broker] Preparing missing quico ' + quico + ' for WebTransport');
+  console.log('[Broker] Preparing missing quico ' + quico + ' for QUIC');
   fs.mkdirSync(cache, {recursive:true});
   const temp = fs.mkdtempSync(path.join(cache, 'install-'));
   try {

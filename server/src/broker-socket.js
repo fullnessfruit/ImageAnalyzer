@@ -1,5 +1,5 @@
 'use strict';
-// Same frame format for a WebTransport stream, an upgraded TCP stream and
+// Same frame format for a direct QUIC stream, an upgraded TCP stream and
 // binary WebSocket messages. A fresh authenticated session owns every request.
 class BrokerSocket {
   static hex(data) {
@@ -71,31 +71,8 @@ class BrokerSocket {
       const open = async () => {
         if (type === 'tcp') {
           await this.options.tcp(channel, url, receive, close, this.limit);
-        } else if (type === 'webtransport') {
-          url.protocol = 'https:';
-          if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
-          const WT = await this.options.webTransport();
-          if (channel.ended) return;
-          const value = Uint8Array.from(this.cert.match(/../g), s => parseInt(s,16));
-          const wt = new WT(url.href, { serverCertificateHashes: [{algorithm:'sha-256',value}] });
-          channel.abort = () => wt.close();
-          wt.closed.then(close, close);
-          await wt.ready;
-          const stream = await wt.createBidirectionalStream();
-          const writer = stream.writable.getWriter();
-          const reader = stream.readable.getReader();
-          channel.abort = () => {
-            reader.cancel().catch(()=>{});
-            writer.abort().catch(()=>{});
-            wt.close();
-          };
-          channel.send = bytes => {
-            const block = new Uint8Array(bytes.length + 4);
-            new DataView(block.buffer).setUint32(0,bytes.length);
-            block.set(bytes,4);
-            writer.write(block).catch(close);
-          };
-          BrokerSocket.readFrames(reader, receive, this.limit).then(close,close);
+        } else if (type === 'quic') {
+          await this.options.quic(channel, url, receive, close, this.limit, this.cert);
         } else {
           url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
           const ws = new WebSocket(url.href);
@@ -123,8 +100,8 @@ class BrokerSocket {
         if (body.service !== 'ocr-broker' || body.transport !== type) throw new Error('Invalid broker session');
         return body;
       };
-      const info = await BrokerSocket.bounded(open(),type === 'webtransport' ? 5500 : 10000,close);
-      channel.hash = info.certificateHash;
+      const info = await BrokerSocket.bounded(open(),type === 'quic' ? 5500 : 10000,close);
+      channel.hash = info.quicCertificateHash;
       if (channel.ended) throw new Error('Session ended');
       return channel;
     } catch (error) {
@@ -223,19 +200,20 @@ class BrokerSocket {
     // Bootstrap the short-lived TLS pin over an OCR1-authenticated connection.
     // No job is submitted until the final transport has been selected.
     let channel;
-    if (this.cert && this.options.webTransport) {
-      try { channel = await this.dial('webtransport'); } catch {}
+    if (this.cert && this.options.quic) {
+      try { channel = await this.dial('quic'); }
+      catch (error) { this.options.log?.('QUIC reconnect unavailable - ' + error.message); }
     }
     if (!channel && this.options.tcp) {
       try { channel = await this.dial('tcp'); } catch {}
     }
     if (!channel) channel = await this.dial('websocket');
-    if (channel.type !== 'webtransport' && channel.hash && channel.hash !== this.cert && this.options.webTransport) {
+    if (channel.type !== 'quic' && this.options.quic && /^[a-f0-9]{64}$/.test(channel.hash) && channel.hash !== this.cert) {
       this.cert = channel.hash;
       try {
-        const wt = await this.dial('webtransport');
+        const preferred = await this.dial('quic');
         channel.close();
-        channel = wt;
+        channel = preferred;
       } catch (error) { this.options.log?.('UDP unavailable, using ' + channel.type + ' - ' + error.message); }
     }
     if (this.stopped || channel.ended) {
