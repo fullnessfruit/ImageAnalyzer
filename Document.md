@@ -835,6 +835,7 @@ NAT가 막는 건 *확장 → 노트북* 한 방향이라, 노트북이 브로�
 `worker-connection.js`의 `connect()`는 최초 접속 전에 `worker-transport.js`의 `prepareTransport()`를 호출한다. Node.js 24 이상에서 프로젝트에 설치된 `quico`를 먼저 읽고, 없으면 `package-lock.json`의 해당 패키지와 의존 항목으로 만든 해시에 맞는 캐시를 찾는다. 둘 다 없으면 `node_modules/.cache/image-analyzer` 아래의 임시 디렉터리에서 해당 패키지들만 `npm ci --ignore-scripts`로 설치한다. 설치가 끝난 디렉터리만 캐시로 공개한다. 패키지 준비는 QUIC 접속 기한 밖에서 수행한다. 실패하면 의존성 오류를 기록하고 TCP 또는 WebSocket을 사용한다. 공유 키는 시작할 때 생성하지 않는다.
 
 `worker-connection.js`는 `broker-socket.js`를 통해 TCP 또는 WebSocket으로 서명된 초기 응답을 받고 인증서 지문을 확인한다. `worker-quic.js`는 `quico.createQuicClientSocket`으로 브로커 주소의 같은 번호 UDP 포트에 직접 연결한다. ALPN `aa-stream-v1`과 인증서의 유효 기간 및 서명된 `quicCertificateHash`를 확인한 뒤 양방향 스트림 0에서 TCP와 같은 4바이트 길이 프레임으로 OCR1 인증과 작업을 처리한다. HTTP/3 단계는 없다. 재연결은 보관한 지문으로 QUIC을 먼저 시도한다. 지문이 바뀌면 서명된 새 값으로 재시도한다. 직접 QUIC 미지원, UDP 차단, 인증 실패 시 기존 TCP 또는 WebSocket 연결을 유지한다. 연결을 잃으면 최초 10분은 1분, 1시간까지는 10분, 이후에는 1시간 간격으로 재접속한다.
+브로커 호스트는 TCP 3100 외에 UDP 3100도 EC2 보안 그룹과 Windows 방화벽 양쪽에서 허용해야 한다. 두 규칙 모두 TCP 3100과 같은 출처 목록으로 제한한다. 어느 한쪽의 UDP 수신이 막히면 TCP 인증은 성공해도 QUIC 핸드셰이크는 응답 없이 끝나므로 기존 TCP 세션으로 계속 일한다.
 
 **루프**
 - `server/src/worker-queue.ts`는 최초 배정 때 실행 가능한 입력 전체를 저장한다. 이후 `queueSync`의 변경·제거를 적용하고 `queueRef` 배정은 제거 전에 로컬 입력과 합친다. 커서가 무효면 전체를 다시 받는다. 목록에 있어도 브로커가 배정한 작업만 실행한다.
