@@ -11,6 +11,7 @@
 
 import path from "path";
 import { powerSaveEnabled } from "./native-runtime";
+import { inferenceResources } from "./inference-scheduling";
 import { WorkerQueue } from "./worker-queue";
 import { jobSignal, checkCancellation, runCancellable, JobCancelled } from "./job-cancellation";
 import nodeCrypto from "crypto";
@@ -279,6 +280,15 @@ async function fetchImage(url: string, onFailure?: (error: string) => void): Pro
   }
 }
 
+type ImageTimings = { downloadMs?: number; analysisMs?: number };
+
+/** Separate network retries from preprocessing/inference; cached stages stay absent. */
+async function timeImageStage<T>(timings: ImageTimings, stage: keyof ImageTimings, run: () => Promise<T>): Promise<T> {
+  const started = performance.now();
+  try { return await run(); }
+  finally { timings[stage] = Math.round(performance.now() - started); }
+}
+
 /**
  * 한 job의 모든 이미지를 OCR해 매칭된 줄을 합친다.
  *
@@ -323,6 +333,7 @@ async function runJob(job: Job, attemptId: string) {
     }
 
     const started = Date.now();
+    const timings: ImageTimings = {};
     const brokerKey = job.mediaCacheKeys?.[imageIndex];
     const cached = !job.analysisOnly && !job.forceAnalysis ? ocrResultCache.get(url, analysisKey) : undefined;
     let result = cached?.result;
@@ -330,21 +341,21 @@ async function runJob(job: Job, attemptId: string) {
     let bytes = cached?.bytes;
     let reusedFromImageUrl: string | undefined;
     if (!cached) {
-      const buffer = await fetchImage(url);
+      const buffer = await timeImageStage(timings, "downloadMs", () => fetchImage(url));
       checkCancellation();
       if (!buffer) {
-        appendAnalysisLog({ event: "image_result", ...imageRef, status: "fetch_failed" });
+        appendAnalysisLog({ event: "image_result", ...imageRef, status: "fetch_failed", ...timings });
         continue;
       }
       imageSha256 = nodeCrypto.createHash("sha256").update(buffer).digest("hex");
       bytes = buffer.length;
       try {
         ({ result, reusedFromImageUrl } = await analyzed.getOrAnalyze(
-          imageSha256, url, () => performOCR(buffer, searchLists, cfg.ocr),
+          imageSha256, url, () => timeImageStage(timings, "analysisMs", () => performOCR(buffer, searchLists, cfg.ocr)),
         ));
       } catch (e: any) {
         checkCancellation();
-        appendAnalysisLog({ event: "image_result", ...imageRef, status: "ocr_failed", imageSha256, error: e.message });
+        appendAnalysisLog({ event: "image_result", ...imageRef, status: "ocr_failed", imageSha256, error: e.message, ...timings });
         throw e;
       }
       checkCancellation();
@@ -364,6 +375,7 @@ async function runJob(job: Job, attemptId: string) {
       reusedFromImageUrl,
       bytes, found: result.found, detail: result.detail, regions: result.regions,
       elapsedMs: Date.now() - started,
+      ...timings,
     });
     console.log(
       `Image analyzed - jobId: ${job.jobId}, image: ${imageIndex + 1}/${job.imageUrls.length}, url: ${url}, ms: ${Date.now() - started}, regions: ${result.regions}, found: ${result.found.length}, source: ${cached ? "7d-url-cache" : reusedFromImageUrl ? "job-image-cache" : "inference"}, reusedFrom: ${reusedFromImageUrl || "none"}`,
@@ -407,6 +419,7 @@ async function runVisionJob(job: Job, attemptId: string) {
       continue;
     }
     const started = Date.now();
+    const timings: ImageTimings = {};
     const brokerKey = job.mediaCacheKeys?.[imageIndex];
     const cached = !job.analysisOnly && !job.forceAnalysis ? visionResultCache.get(url, analysisKey) : undefined;
     let result = cached?.result;
@@ -415,22 +428,22 @@ async function runVisionJob(job: Job, attemptId: string) {
     let reusedFromImageUrl: string | undefined;
     if (!cached) {
       let fetchError = "image fetch failed";
-      const buffer = await fetchImage(url, error => { fetchError = error; });
+      const buffer = await timeImageStage(timings, "downloadMs", () => fetchImage(url, error => { fetchError = error; }));
       checkCancellation();
       if (!buffer) {
         warnings.push(`${url}: ${fetchError}`);
-        appendAnalysisLog({ event: "image_result", ...imageRef, status: "fetch_failed", error: fetchError });
+        appendAnalysisLog({ event: "image_result", ...imageRef, status: "fetch_failed", error: fetchError, ...timings });
         continue;
       }
       imageSha256 = nodeCrypto.createHash("sha256").update(buffer).digest("hex");
       bytes = buffer.length;
       try {
         ({ result, reusedFromImageUrl } = await analyzed.getOrAnalyze(
-          imageSha256, url, () => analyzeNamedImage(buffer, names, cfg),
+          imageSha256, url, () => timeImageStage(timings, "analysisMs", () => analyzeNamedImage(buffer, names, cfg)),
         ));
       } catch (e: any) {
         checkCancellation();
-        appendAnalysisLog({ event: "image_result", ...imageRef, status: "analysis_failed", imageSha256, error: summarizeAnalysisError(e) });
+        appendAnalysisLog({ event: "image_result", ...imageRef, status: "analysis_failed", imageSha256, error: summarizeAnalysisError(e), ...timings });
         throw e;
       }
       checkCancellation();
@@ -441,7 +454,7 @@ async function runVisionJob(job: Job, attemptId: string) {
     fetched++;
     matches.push(...result.map(match => ({ ...match, imageUrl: url })));
     appendAnalysisLog({ event: "image_result", ...imageRef, status: cached ? "cached" : reusedFromImageUrl ? "reused" : "analyzed", imageSha256,
-      reusedFromImageUrl, bytes, names, matches: result, elapsedMs: Date.now() - started });
+      reusedFromImageUrl, bytes, names, matches: result, elapsedMs: Date.now() - started, ...timings });
     console.log(`Image analyzed - jobId: ${job.jobId}, image: ${imageIndex + 1}/${job.imageUrls.length}, url: ${url}, ms: ${Date.now() - started}, matches: ${result.length}, source: ${cached ? "7d-url-cache" : reusedFromImageUrl ? "job-image-cache" : "inference"}`);
   }
   const error = names.length > 0 && fetched === 0 ? `none of ${job.imageUrls.length} images could be fetched` : null;
@@ -639,6 +652,13 @@ async function checkBatteryAndMaybeShutdown(): Promise<void> {
 }
 
 async function main() {
+  const { logInferenceResources } = await import("./analysis-log");
+  logInferenceResources({ mode: "worker", workerId: WORKER_ID });
+  const startedAt = performance.now();
+  const startup = { mode: "worker" as const, workerId: WORKER_ID, broker: BROKER_URL,
+    kinds, powerSave: powerSaveEnabled, nodeVersion: process.version,
+    onnxRuntimeVersion: require("onnxruntime-node/package.json").version };
+  appendAnalysisLog({ event: "worker_start", ...startup, inference: inferenceResources() });
   console.log("Initializing worker - broker: " + BROKER_URL + ", workerId: " + WORKER_ID);
   console.log(
     BATTERY_SHUTDOWN_PERCENT > 0
@@ -658,7 +678,9 @@ async function main() {
     await prepareFaceVerifier();
   }
   await initOCR(MODELS_DIR);
-  console.log(`Worker ready - kinds: ${FULL_MODE ? "ocr,image" : "ocr"}, powerSave: ${powerSaveEnabled}`);
+  const inference = inferenceResources();
+  appendAnalysisLog({ event: "worker_ready", ...startup, inference, initializationMs: Math.round(performance.now() - startedAt) });
+  console.log(`Worker ready - kinds: ${FULL_MODE ? "ocr,image" : "ocr"}, powerSave: ${powerSaveEnabled}, parallelInferences: ${inference.concurrency}/${inference.maximum}, threadsPerInference: ${inference.threads}, logicalCpus: ${inference.cpus}, freeMemoryMiB: ${Math.floor(inference.resources.availableMemoryBytes / 1024 ** 2)}`);
 
   // Local status only. A sleeping worker sends no claims until a work signal arrives.
   setInterval(() => {

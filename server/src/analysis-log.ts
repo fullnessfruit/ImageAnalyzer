@@ -3,11 +3,19 @@
 import fs from "fs";
 import path from "path";
 import { PROJECT_ROOT } from "./config";
+import { observeInferenceResources } from "./inference-scheduling";
 
 export type AnalysisLogEntry = Record<string, unknown> & {
-  event: "image_request" | "image_result" | "job_result" | "job_delivery" | "job_error" | "broker_poll";
+  event: "image_request" | "image_result" | "job_result" | "job_delivery" | "job_error" | "broker_poll" | "worker_start" | "worker_ready" | "resource_status";
   mode: "worker" | "http" | "cli";
 };
+
+export function logInferenceResources(context: { mode: AnalysisLogEntry["mode"]; workerId?: string }) {
+  return observeInferenceResources(inference => {
+    try { appendAnalysisLog({ event: "resource_status", ...context, inference }); }
+    catch (error: any) { console.error(`Resource log failed - error: ${String(error.message).replace(/\s+/g, " ")}`); }
+  });
+}
 
 // AnnouncementAggregator의 다운로드 로그처럼 파일명과 행 시작에 ISO UTC 시각을 쓴다.
 // PID까지 포함해 같은 초에 기동한 여러 워커가 한 파일에 쓰지 않도록 한다.

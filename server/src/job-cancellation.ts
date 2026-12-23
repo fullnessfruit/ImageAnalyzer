@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const current = new AsyncLocalStorage<AbortSignal>();
 export const jobSignal = () => current.getStore();
 export const checkCancellation = () => jobSignal()?.throwIfAborted();
+export const withCancellationSignal = <T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> => current.run(signal, run);
 
 export async function runCancellable<T>(
   watch: ((active: () => boolean) => Promise<{ cancelled: boolean }>) | undefined, run: () => Promise<T>,

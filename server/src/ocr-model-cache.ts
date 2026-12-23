@@ -4,8 +4,6 @@ import fs from "fs";
 import path from "path";
 import * as ort from "./native-runtime";
 
-const SESSION_OPTIONS: ort.InferenceSession.SessionOptions = { intraOpNumThreads: 4 };
-
 function prunedModelPath(sourcePath: string): string {
   const runtimeVersion = require("onnxruntime-node/package.json").version as string;
   const digest = crypto.createHash("sha256")
@@ -25,7 +23,6 @@ async function preparePrunedModel(sourcePath: string): Promise<string> {
   const tempPath = `${prunedPath}.${process.pid}.${crypto.randomUUID()}.tmp.onnx`;
   try {
     const preparation = await ort.InferenceSession.create(sourcePath, {
-      ...SESSION_OPTIONS,
       graphOptimizationLevel: "disabled",
       optimizedModelFilePath: tempPath,
       logSeverityLevel: 3,
@@ -46,10 +43,10 @@ async function preparePrunedModel(sourcePath: string): Promise<string> {
 
 export async function loadV5Session(sourcePath: string): Promise<ort.InferenceSession> {
   try {
-    return await ort.InferenceSession.create(await preparePrunedModel(sourcePath), SESSION_OPTIONS);
+    return await ort.InferenceSession.create(await preparePrunedModel(sourcePath));
   } catch (error: any) {
     // Keep OCR available if the cache cannot be written or loaded.
     console.warn(`OCR v5 pruned model unavailable - source: ${sourcePath}, error: ${error.message}`);
-    return ort.InferenceSession.create(sourcePath, { ...SESSION_OPTIONS, logSeverityLevel: 3 });
+    return ort.InferenceSession.create(sourcePath, { logSeverityLevel: 3 });
   }
 }

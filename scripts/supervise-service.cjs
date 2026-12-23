@@ -3,6 +3,8 @@ const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const {setTimeout: delay} = require('node:timers/promises');
 const {runtimePath} = require('./vision-node.cjs');
+const {cpuCapacity} = require('../server/src/inference-capacity');
+const os = require('node:os');
 
 async function main() {
   const [, , service, ...args] = process.argv;
@@ -19,7 +21,9 @@ async function main() {
   if (process.platform !== 'win32') process.once('SIGUSR2', shutdown); // nodemon reload
 
   async function run(executable, arguments_) {
-    active = spawn(executable, arguments_, {stdio: 'inherit'});
+    const env = {...process.env};
+    if (service !== 'status' && !env.UV_THREADPOOL_SIZE) env.UV_THREADPOOL_SIZE = String(cpuCapacity(os.availableParallelism()).poolSize);
+    active = spawn(executable, arguments_, {stdio: 'inherit', env});
     try {
       const [code, signal] = await once(active, 'exit');
       return code ?? signal;
