@@ -92,6 +92,8 @@ The model-loading npm commands use `scripts/vision-node.cjs`. On Windows it star
 검색어마다 다시 실행하지 않는다.** 모델마다 모든 스트립을 폭이 비슷한 것끼리 최대 4개씩
 배치 인식하고, 각 검색어가 계산된 격자를 공유한다. 스트립이 많으면 모델당 ONNX 호출은 여러 번이다.
 
+서로 독립적인 언어 모델의 배치 인식은 `parallelTasks()`로 겹치되 PC 전체 추론 예산을 따른다. 모델 안의 배치 순서는 유지하고, 격자 맵은 모델의 기존 순서로 조립해 완료 시점에 따라 동점 후보의 순서가 바뀌지 않게 한다. 90도 회전 재검사에도 같은 규칙을 사용한다. 채점 대상·임계값·배치 크기는 병렬도와 무관하다.
+
 표현 불가능한 모델의 점수는 0으로 확정되므로 인식을 건너뛴다. 모델을 추가할 때는 `RecKind`,
 `initOCR()`의 로딩 목록 및 해당 모델의 전처리를 함께 확인해야 한다. v5는 공식 설정의 BGR 입력을
 쓰고, 기존 `ja`·`ko` 경로는 RGB를 유지한다. 세 모델 모두 출력이 CTC 확률 격자라 `scorePart()`가
@@ -348,6 +350,10 @@ ImageAnalyzer 음성의 **불일치**이지 정답 자료가 아니므로 이미
 (`MAX_REGIONS`)은 유지한다. 검출 스케일을 줄이면 더 빨라질 수 있으나 작은 글자 재현율을
 잃을 수 있어 그대로 둔다.
 
+추론 병렬도는 CPU 수만으로 고정하지 않고 실행 중 부하와 메모리·파일 캐시 상태에 따라 조절한다. 독립 모델을 동시에 실행할 수 있지만 같은 모델의 호출은 직렬화한다. 이미지 내용, 다른 프로그램의 부하, 모델 준비 상태에 따라 효과가 달라지며 브로커 연결·배정 대기는 병렬 추론으로 줄어들지 않는다. 실제 운용 비교에는 `image_result.analysisMs`와 `resource_status`를 함께 사용한다.
+
+Windows Node.js 26.15.1·ONNX Runtime 1.24.3·i7-13700F에서 자원 제어를 포함한 자동 테스트 31개가 통과했다. 갤러리의 임시 DB 사본과 후보 저장을 끈 설정으로 `HM3BnxtawAEfEc6.png`, `HG-AYKEbAAAVL5o.jpg`, `HUp3BAfbkAE98jj.jpg`, `HXi_frxa4AAjDow.jpg`를 이전 실행 순서와 새 스케줄러로 각각 분석해 경과 시간 외 결과 전체가 같음을 확인했다. 관측 중 허용 수는 1개에서 3개로 증가했고 Windows 제공자 오류는 없었다. 이는 실행 순서 변경의 회귀 검사이며 기존 OCR 미검출을 해결했다거나 모든 샘플의 정답을 통과했다는 의미가 아니다. 같은 프로세스에서 이전 순서를 먼저 실행한 소수 비교이므로 이 검사 시간으로 일반적인 속도 개선율을 단정하지 않는다.
+
 ---
 
 ## 파일별 상세
@@ -362,6 +368,53 @@ Node.js 24 이상과 `package-lock.json`에 고정한 패키지를 사용한다.
 `build.cjs`는 `headers.json`의 SHA-256으로 헤더를 검증하고 C++20 Node-API 모듈을 컴파일한다. Windows x64는 `vision-win32-x64.node`를 배포한다. `native-runtime.ts`는 파일 해시로 구분한 실행 사본을 로드해 동작 중에도 배포 파일을 교체할 수 있도록 한다.
 
 `runtime.cpp`는 ONNX 세션 생성·추론을 비동기로 실행하고 취소 요청 시 실행 중인 호출의 `RunOptions`에 종료를 요청한다. `vision.hpp`는 픽셀 변환·CTC 판독과 키워드 점수·정규화·갤러리 비교를 담당한다. 이미지 디코딩, 영역 선정, 결과 조합, 등록 및 통신은 Node.js에서 처리한다.
+
+### server/src/inference-scheduling.ts
+
+PC에 맞춘 추론 예산을 서버·워커·CLI에서 공유한다. 프로세스나 모델 사본을 늘리지 않고 독립 모델의 실행을 겹친다. 모든 `InferenceSession.run()`이 같은 `InferenceQueue`를 통과하므로 OCR 내부 병렬 실행과 얼굴·캐릭터·의상 병렬 실행이 중첩돼도 ONNX 호출 수가 무제한으로 늘지 않는다. 이미지와 브로커 작업은 워커에서 계속 순서대로 처리한다.
+
+- `executionProfile()`은 `inference-capacity.js`의 `cpuCapacity()`로 모델당 스레드와 하드웨어 상한을 구한다. 모델당 스레드는 사용 가능한 논리 CPU 수의 절반을 내림해 1~4개로 제한한다. 동시 실행 상한은 논리 CPU 수를 모델당 스레드로 나눈 값이며, 실제 libuv 작업 풀에서 I/O용 한 자리를 남기는 한도도 적용한다. 전체 RAM 용량별 고정 등급은 두지 않는다. 모델 내부 스레드 수는 세션 생성 때 고정하며 실행 중에는 동시 `run()` 수를 조절한다.
+- `startInferenceMonitoring()`은 관측을 한 번 시작하고 Windows 프로세스 우선순위를 Below Normal로 낮춘다. 이미 더 낮으면 유지한다. OS가 다른 작업에 먼저 CPU를 배분하면서 유휴 CPU는 사용할 수 있게 하는 장치다. 우선순위 변경 실패는 기록하고 분석을 계속한다.
+- 동시 추론은 1개에서 시작한다. 관측에 따라 줄이거나 늘리며, 대기열이 있거나 최근 서로 다른 모델이 실행 한도 때문에 기다린 경우에만 확대한다. 같은 모델의 대기나 아무 일도 없는 상태는 병렬 수요로 세지 않는다. CPU·메모리 관측은 2초마다 갱신하고 대기열을 다시 진행한다.
+- 환경 변수 `IMAGEANALYZER_PARALLELISM`은 기본 `auto`이며 양의 정수는 하드웨어·작업 풀 상한을 더 낮추는 용도다. `1`도 메모리 부족 시 대기와 복구를 적용한다. 일반·절전 런처가 같은 규칙을 쓰며 설정 변경은 재시작 후 반영된다.
+- `InferenceQueue`는 프로세스 전체 실행 수와 세션당 한 호출을 함께 제한한다. 같은 세션을 기다리는 호출이 다른 모델의 빈 자리를 막지 않는다. 추론 전후 RSS 증가량을 제어기에 전달하며, 새 호출 직전에도 메모리를 다시 확인한다. 심한 부족에서는 신규 호출을 0개로 제한하고 회복을 기다린다. 실행 중인 호출을 자원 압박만으로 강제 중단하지는 않는다.
+- 대기 취소는 ONNX 호출 전에 제거하고 실행 중 취소는 기존 native 종료 경로를 쓴다. 각 호출은 자기 작업의 신호를 캡처한다. 대기열이 남아 있으면 관측 타이머를 유지해 CLI가 메모리 대기 중 조용히 종료되는 것을 막는다.
+- `parallelTasks()`는 독립 단계의 준비를 하드웨어 상한까지 겹치되 비싼 ONNX 실행은 공통 큐에서 제어한다. 결과는 입력 순서로 반환한다. `job-cancellation.ts`의 `withCancellationSignal()`로 부모 취소를 상속한 분기 범위를 만들고, 한 분기가 실패하면 그 범위의 형제 작업을 취소한다. 이미 시작한 작업을 정리한 뒤 오류를 전달하므로 메모리 대기 중인 형제 때문에 실패 반환이 막히거나 이전 추론이 뒤에 남지 않는다. 다른 job의 취소 범위는 건드리지 않는다.
+- `inferenceResources()`는 설정 상한·현재 허용 수·실행/대기 수·판단 이유·최근 자원 관측을 함께 반환한다. `observeInferenceResources()`는 병렬도 변경과 60초 간격 상태를 구독한다. 워커·HTTP·CLI가 이를 UTC `resource_status` 로그로 남긴다.
+
+### server/src/adaptive-inference.ts
+
+`AdaptiveInference`는 관측과 분리한 순수 제어기다. `observeMemory()`는 추론 전후 RSS 증가의 최댓값을 보존한다. ONNX 메모리 arena는 재사용되므로 이후 증가량이 0이라고 추론 비용이 사라졌다고 보지 않는다. 추정 실행 비용은 이 관측값·현재 RSS의 5%·전체 RAM의 1/4096 중 최댓값이다. 동시 추론이나 다른 전처리가 RSS에 포함될 수 있어 엄밀한 모델별 피크 메모리 측정은 아니다.
+
+`update()`는 가용 RAM에서 최근 감소 속도의 5초분을 남기고 commit 한도의 여유도 함께 본다. Windows 가용 메모리에는 회수 가능한 standby가 이미 들어 있으므로 이를 다시 더하거나 파일 캐시 전체를 고정 점유로 빼지 않는다. `admissionLimit()`은 새 실행 직전 가용 RAM·commit 여유가 추정 비용의 절반보다 부족하면 일시 대기시킨다. 회복 시 새 관측으로 다시 진행한다.
+
+CPU는 시스템 사용률에서 본 프로세스 사용률을 뺀 다른 작업의 사용률을 평활화해 여유를 계산한다. 자기 추론 때문에 CPU가 바쁘다는 이유만으로 계속 감속하는 것을 피한다. GPU는 현재 **CPU 추론을 GPU로 옮기는 기능이 아니다**. 다른 그래픽 작업이 활발할수록 CPU 여유를 추가로 남기며, NVIDIA의 VRAM 점유율도 그 강도에 반영한다. GPU가 쉬는데 VRAM만 할당돼 있다는 이유로 감속하지 않는다. 용량을 제공하지 않는 장치는 사용 바이트·GPU 활동만 기록하고 점유율을 만들어내지 않는다.
+
+하드 페이지 폴트는 디스크에서 읽는 `Page Reads/sec`와 입력 페이지 수로 관측한다. 모델·실행 파일의 최초 로드도 포함되므로 폴트 수 하나만으로 RAM 부족이라고 판단하지 않는다. 디스크 포화·전체 읽기 중 page read 비중·메모리 부족이 겹칠 때 감속한다. Windows 파일 캐시도 standby 감소와 실제 캐시 읽기 실패율, 디스크 부하가 함께 증가할 때 압박으로 본다.
+
+보통 압박은 두 차례 연속 관측 후 줄이고 심한 메모리 부족은 즉시 반영한다. 회복은 관측 세 차례가 안정적이고 마지막 조절 후 6초 이상 지났을 때 한 단계씩 높인다. Windows 관측이 30초보다 오래됐거나 핵심 관측을 못 받으면 여유가 있다고 추측해 늘리지 않는다. Sharp 전처리와 모델 로딩 전체를 제한하는 장치는 아니며, 최대 프로세스 메모리나 다른 앱의 응답 시간을 보장하지 않는다.
+
+### server/src/resource-monitor.ts / scripts/resource-sampler.ps1
+
+`ResourceMonitor.sample()`은 2초마다 OS CPU 시간과 프로세스 CPU 시간의 차이, 가용 RAM, 프로세스 RSS를 읽는다. `current()`도 호출 시점의 RAM·RSS를 확인하되 CPU는 마지막 구간 관측을 유지한다. Windows의 느린 제공자는 메인 이벤트 루프와 분리한 PowerShell 프로세스 하나가 기본 10초마다 CIM으로 읽는다. 새 컴파일이나 관리 권한, 전역 메모리 설정 변경은 없다.
+
+- `PerfOS_Memory`: 가용 RAM, commit 사용량·한도, resident system cache, standby, page read/input/output 속도.
+- `PerfOS_Cache`: Copy Read·Data Map 횟수와 적중률. 해당 구간 읽기가 없으면 적중률은 `null`이다. **Windows 시스템 전체 캐시 수치**이며 ImageAnalyzer의 URL 결과 캐시 적중률이나 모델 파일만의 적중률이 아니다.
+- `PerfDisk_PhysicalDisk`: 전체 디스크 읽기 속도와 유휴율로부터 계산한 활동률.
+- GPU 성능 카운터: 같은 adapter/engine의 프로세스별 사용률을 합하고 가장 바쁜 엔진을 택한다. 서로 다른 엔진 사용률을 모두 더해 100%를 넘기지 않는다. adapter별 dedicated/shared 사용량과 commit도 기록한다.
+- `NvidiaSnapshot()`: 설치된 `nvidia-smi.exe`가 있으면 GPU 활동률과 실제 VRAM 용량·사용량을 별도로 조회한다. 2초 제한을 두며 실패·미지원 값은 미측정으로 남긴다. NVIDIA UUID와 WDDM adapter ID를 임의로 같은 장치라고 합산하지 않는다.
+
+Windows가 남는 RAM에 파일 캐시를 유지하고 필요할 때 회수하도록 둔다. 파일을 강제로 미리 읽거나 캐시 상한·최솟값을 고정하지 않는다. 관측은 현재 캐시를 잃고 디스크 읽기가 늘어나는 상황에서 분석이 더 밀어붙이지 않도록 사용하는 것이다. [Windows cache 카운터 정의](https://learn.microsoft.com/en-us/previous-versions/aa394313(v=vs.85))와 [하드 페이지 폴트의 의미](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/how-to-determine-the-appropriate-page-file-size-for-64-bit-versions-of-windows)를 참고한다.
+
+helper는 JSON 한 줄씩 반환하며 제공자 오류, 수집 소요 시간·CPU 시간, helper RSS도 남긴다. `startWindowsHelper()`는 출력 크기와 필드를 확인하고 45초 동안 유효 응답이 없으면 종료한 뒤 30초 후 재시도한다. 재시작했다고 이전 관측의 시각을 갱신하지 않는다. 부모 프로세스 핸들을 감시해 부모 종료 시 끝나며, `stop()`도 소유한 helper를 종료한다. 일반 유휴 관측은 CLI 종료를 붙잡지 않고 `keepAlive()`가 추론 대기 중에만 타이머를 유지한다. Windows가 아니면 CPU·RAM만 사용하고 Windows 전용 항목은 미측정으로 남긴다.
+
+`tests/adaptive-inference.test.cjs`는 자기/다른 앱의 CPU 부하, RAM·commit 고갈, 캐시 손실과 초기 파일 읽기의 구분, GPU·VRAM 압박, 미측정 값, 감속 후 회복을 재생한다. `tests/inference-scheduling.test.cjs`는 하드웨어·작업 풀 상한, 같은 세션 직렬화, 대기 취소, 오류 후 반환, 분기 취소 범위, 메모리 대기와 CLI 수명 유지를 검증한다.
+
+### server/src/inference-capacity.js / scripts/vision-node.cjs
+
+`cpuCapacity()`는 런처와 TypeScript 실행 코드가 같은 CPU 계산을 재사용하게 하는 공통 함수다. Node의 작업 풀은 프로세스가 시작되기 전에 정해야 하므로 런처가 `UV_THREADPOOL_SIZE`를 정한다. 기본 크기는 CPU 기반 동시 추론 상한에 I/O용 1개를 더하고 최소 4개다. 사용자가 이미 지정한 값은 보존한다. `vision-node.cjs --print-pool-size`는 DLL 준비 없이 그 숫자만 반환한다.
+
+Windows foreground 워커는 `scripts/restart-worker.bat`이 이 값을 받아 실제 워커 실행 전에 환경에 넣는다. 예약 작업은 `scripts/supervise-service.cjs`가 분석 프로세스 자식의 환경에 같은 값을 넣고 상태 뷰어에는 넣지 않는다. npm의 모델 로딩 명령은 `vision-node.cjs`의 `launch()`에서 처리한다. 직접 Node를 실행해 풀을 지정하지 않으면 실행 코드가 기본 4개로 계산해 추론은 최대 3개까지만 허용한다. 예를 들어 논리 CPU 24개인 PC의 기본 런처는 풀 7개·모델당 4스레드·동시 추론 상한 6개이며 실제 허용 수는 관측에 따라 변한다.
 
 ### config.json
 ```json
@@ -649,7 +702,7 @@ Performer A의 확정 얼굴은 유지하고 다른 사람에게 붙은 약한 �
 ### server/src/analyze.ts
 **역할**: 분석 오케스트레이션. HTTP와 분리해 CLI에서도 같은 경로를 쓴다.
 
-`analyzeImage()`가 필요한 검출을 먼저 병렬로 끝내고 인식 단계가 그 결과를 공유한다. 선택 인자 `AnalysisTargets`는 종류별 요청 이름 집합이며, 지정한 경우 대상이 있는 종류만 실행한다. 얼굴은 SCRFD·ArcFace와 경계 점수의 GlintR100, 캐릭터는 anime-person 검출·CCIP와 필요시 태거, 의상은 anime-person·anime-face 검출과 마스킹 태거를 사용한다. 얼굴 요청만 있으면 캐릭터·의상의 검출·추론·후보 수집은 전혀 실행하지 않는다. 인자를 생략하는 HTTP·CLI·샘플 검증의 전체 분석 동작은 유지한다.
+`analyzeImage()`는 필요한 검출을 마친 뒤 그 결과를 얼굴·캐릭터·의상 인식이 공유한다. 검출 단계와 뒤의 세 인식 분기는 각각 `parallelTasks()`로 PC의 추론 예산 안에서 실행하며, 한 종류 안의 영역 순서와 후보 수집 순서는 유지한다. 선택 인자 `AnalysisTargets`는 종류별 요청 이름 집합이며, 지정한 경우 대상이 있는 종류만 실행한다. 얼굴은 SCRFD·ArcFace와 경계 점수의 GlintR100, 캐릭터는 anime-person 검출·CCIP와 필요시 태거, 의상은 anime-person·anime-face 검출과 마스킹 태거를 사용한다. 얼굴 요청만 있으면 캐릭터·의상의 검출·추론·후보 수집은 전혀 실행하지 않는다. 인자를 생략하는 HTTP·CLI·샘플 검증의 전체 분석 동작은 유지한다.
 
 활성 종류의 갤러리 경쟁자는 1위·2위 margin 계산에 보존한다. 요청하지 않은 이름이 이기면 결과와 후보 수집에서 제외하며, 차순위 요청 이름을 대신 승인하지 않는다. 약한 얼굴·태거 결과에도 같은 이름 제한을 적용한다. OCR은 별도 `searchLists` 인자로 제어하며 이름 대상 제한과 섞지 않는다.
 
@@ -754,6 +807,12 @@ CLI도 실패를 보고한다. `summarizeAnalysisError()`는 원인 체인의 �
 브로커 release가 같은 요약을 사용한다. 워커의 `broker_poll` 행은 첫 claim 성공·실패,
 복구와 연결 유지 중인 유휴 상태를 기록한다. 유휴 기록 간격은 10분이다. 반복되는 실패는 10분에 한 번까지만 파일에 남긴다.
 
+`worker_start`와 `worker_ready`는 연결·모델 준비 전후에 같은 PID의 실행 모드(`powerSave`), 작업 종류, Node.js·ONNX Runtime 버전 및 각 시점의 자동 추론 예산(`inference`)을 기록한다. 준비 완료 행에는 연결·모델 로딩에 걸린 `initializationMs`도 남긴다. 일반 모드와 절전 모드의 처리 시간, 시작 중 정체와 작업 중 무진행을 구분하는 근거이며, 실제 분석 시간의 비교에는 같은 입력·설정과 캐시 여부도 함께 확인해야 한다. 이 행이 없는 과거 로그의 모드는 처리 시간만으로 추정하지 않는다.
+
+`logInferenceResources()`는 워커·HTTP·CLI에서 공통 자원 관측을 구독한다. `resource_status`는 60초마다 또는 실제 동시 추론 허용 수가 바뀔 때 현재 자원·판단 이유·실행/대기 수를 한 줄로 남긴다. 자원 진단 로그 저장 실패는 콘솔에 남기되 분석을 중단시키지 않는다. 이미지 요청·결과 로그의 기존 실패 처리 규칙은 그대로다.
+
+워커의 `image_result`는 기존 전체 `elapsedMs`에 더해 다운로드·재시도 구간의 `downloadMs`와 전처리·추론·판정을 포함한 `analysisMs`를 기록한다. `worker.ts`의 공통 `timeImageStage()`가 단조 시계로 실제 실행한 단계만 재며 실패 시에도 경과 시간을 남긴다. URL 캐시는 두 필드가 없고, 다운로드 후 동일 바이트를 재사용하면 `downloadMs`만 있다. 재사용 결과를 0ms 추론으로 집계하지 않으며, 과거의 전체 시간과 새 `analysisMs`를 같은 측정값으로 비교하지 않는다.
+
 ### server/src/job-image-cache.ts
 **역할**: 한 브로커 job 안의 동일 바이트와 여러 job 사이의 동일 URL을 중복 추론하지 않는다.
 `JobImageCache.getOrAnalyze()`는 다운로드된 이미지의 SHA-256을 키로 성공 결과와 첫 URL만
@@ -781,7 +840,7 @@ CLI도 실패를 보고한다. `summarizeAnalysisError()`는 원인 체인의 �
 
 `server_powersave.bat`, `server_local_powersave.bat`, `server_shutdown_powersave.bat`과 `server-ocr_powersave.bat`, `server-ocr_local_powersave.bat`, `server-ocr_shutdown_powersave.bat`은 각각 대응하는 일반 실행 파일에 `--power-save`를 전달한다. 일반 실행 파일에 직접 인자를 줄 수도 있다. `scripts/restart-worker.bat`과 `scripts/supervise-service.cjs`는 재시작할 때 같은 인자를 전달한다. 로컬 주소·배터리 임계값과 2시간 종료 예약은 해당 일반 실행 파일이 정한다. 종료 예약은 워커 재시도 루프 밖에서 한 번만 실행한다.
 
-`server/src/native-runtime.ts`가 시작 인자의 `--power-save` 유무를 한 번 읽고 `powerSaveEnabled`를 모든 모델 세션에 전달한다. `server/native/runtime.cpp`의 `loadModel`이 이 값을 받아 `Task::load`에서 절전 모드에만 `session.force_spinning_stop=1`을 설정한다. 해당 세션의 마지막 동시 추론이 끝나면 내부 스레드가 곧바로 스피닝을 멈춘다. 다음 추론 호출에서는 스피닝을 다시 허용한다. 두 모드 모두 연산 스레드는 4개이며 인자가 없으면 ONNX Runtime 기본 대기 동작을 유지한다. `worker.ts`의 준비 로그가 `powerSave` 값을 표시한다.
+`server/src/native-runtime.ts`가 시작 인자의 `--power-save` 유무를 한 번 읽고 `powerSaveEnabled`를 모든 모델 세션에 전달한다. `server/native/runtime.cpp`의 `loadModel`이 이 값을 받아 `Task::load`에서 절전 모드에만 `session.force_spinning_stop=1`을 설정한다. 해당 세션의 마지막 동시 추론이 끝나면 내부 스레드가 곧바로 스피닝을 멈춘다. 다음 추론 호출에서는 스피닝을 다시 허용한다. 두 모드 모두 `inference-scheduling.ts`가 정한 모델당 1~4개 스레드와 동시 추론 상한을 사용하며, 인자가 없으면 ONNX Runtime 기본 대기 동작을 유지한다. `worker.ts`의 콘솔 준비 로그와 파일의 `worker_start`·`worker_ready` 행이 `powerSave` 값과 추론 예산을 표시한다.
 
 ### server_status.bat / scripts/worker-status.cjs
 **역할**: 예약 작업의 콘솔이 보이지 않거나 사용자가 과거 출력 위치에 머물러 있을 때,

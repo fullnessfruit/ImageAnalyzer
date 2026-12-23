@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { jobSignal } from "./job-cancellation";
+import { inferenceProfile, inferenceQueue, startInferenceMonitoring } from "./inference-scheduling";
 import type { GalleryEntry } from "./db";
 
 export const powerSaveEnabled = process.argv.slice(2).includes("--power-save");
@@ -81,6 +82,7 @@ export class InferenceSession {
     this.inputMetadata={ [model.inputNames[0]]:{shape:model.shape} };
   }
   static async create(file:string,opts:InferenceSession.SessionOptions={}) {
+    startInferenceMonitoring();
     const dir=path.dirname(require.resolve("onnxruntime-node/package.json"));
     const lib=process.platform==="win32" ? "onnxruntime.dll" : process.platform==="darwin" ?
       "libonnxruntime."+require("onnxruntime-node/package.json").version+".dylib" : "libonnxruntime.so.1";
@@ -88,24 +90,26 @@ export class InferenceSession {
     const prepared=opts.optimizedModelFilePath;
     if (!!prepared !== (opts.graphOptimizationLevel==="disabled")) throw new Error("Invalid graph export options");
     const model=await native.load(runtime,path.resolve(file),prepared?path.resolve(prepared):"",
-      opts.intraOpNumThreads ?? 4, opts.logSeverityLevel ?? 2, powerSaveEnabled).result;
+      opts.intraOpNumThreads ?? inferenceProfile.threads, opts.logSeverityLevel ?? 2, powerSaveEnabled).result;
     return new InferenceSession(model);
   }
   async run(inputs:Record<string,Tensor>) {
     const signal=jobSignal();
     signal?.throwIfAborted();
-    const input=inputs[this.inputNames[0]];
-    const {token,result}=native.run(this.model.session,input.data,input.dims);
-    const abort=()=>native.terminate(token);
-    signal?.addEventListener("abort",abort,{once:true});
-    try {
-      const output=await result;
-      signal?.throwIfAborted();
-      return output;
-    }catch(error){
-      signal?.throwIfAborted();
-      throw error;
-    }finally{ signal?.removeEventListener("abort",abort); }
+    return inferenceQueue.run(this.model.session, async () => {
+      const input=inputs[this.inputNames[0]];
+      const {token,result}=native.run(this.model.session,input.data,input.dims);
+      const abort=()=>native.terminate(token);
+      signal?.addEventListener("abort",abort,{once:true});
+      try {
+        const output=await result;
+        signal?.throwIfAborted();
+        return output;
+      }catch(error){
+        signal?.throwIfAborted();
+        throw error;
+      }finally{ signal?.removeEventListener("abort",abort); }
+    }, signal);
   }
   async release(){native.release(this.model.session);}
 }

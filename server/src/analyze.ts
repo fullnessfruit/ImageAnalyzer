@@ -9,6 +9,7 @@ import { checkCancellation } from "./job-cancellation";
 import { performOCR, SearchList, OcrResult } from "./ocr";
 import { cosineSimilarity, matchGallery, scoreEntry } from "./matching";
 import { collectCandidate, CandidateConfig } from "./candidates";
+import { parallelTasks } from "./inference-scheduling";
 
 /** 후보 크롭이 쌓이는 곳. server/src 와 server/dist 어느 쪽에서 실행해도 프로젝트 루트를 가리킨다. */
 const DATA_DIR = path.resolve(__dirname, "..", "..", "data");
@@ -446,24 +447,23 @@ export async function analyzeImage(
   const charactersEnabled = enabled("character");
   const costumesEnabled = enabled("costume");
 
-  const [ocr, realFaces, animeFaces, animePersons] = await Promise.all([
-    performOCR(imageBuffer, searchLists, cfg.ocr),
-    facesEnabled ? detectFaces(imageBuffer) : [],
-    costumesEnabled ? detectAnimeFaces(imageBuffer) : [],
-    charactersEnabled || costumesEnabled ? detectAnimePersons(imageBuffer) : [],
+  const [ocr, realFaces, animeFaces, animePersons] = await parallelTasks([
+    () => performOCR(imageBuffer, searchLists, cfg.ocr),
+    async () => facesEnabled ? detectFaces(imageBuffer) : [],
+    async () => costumesEnabled ? detectAnimeFaces(imageBuffer) : [],
+    async () => charactersEnabled || costumesEnabled ? detectAnimePersons(imageBuffer) : [],
   ]);
 
   // Keep competitors within an enabled kind for margin checks, but never emit or
   // collect candidates for names outside the request. Disabled kinds do no inference.
-  checkCancellation();
-  const faces = facesEnabled
-    ? await recognizeFaces(imageBuffer, realFaces, cfg, targets?.face) : { strong: [], weak: [] };
-  checkCancellation();
-  const characters = charactersEnabled
-    ? await recognizeCharacters(imageBuffer, animePersons, cfg, targets?.character) : { strong: [], weak: [] };
-  checkCancellation();
-  const costumes = costumesEnabled
-    ? await recognizeCostumes(imageBuffer, animePersons, animeFaces, cfg, targets?.costume) : [];
+  const [faces, characters, costumes] = await parallelTasks([
+    async () => facesEnabled
+      ? recognizeFaces(imageBuffer, realFaces, cfg, targets?.face) : { strong: [], weak: [] },
+    async () => charactersEnabled
+      ? recognizeCharacters(imageBuffer, animePersons, cfg, targets?.character) : { strong: [], weak: [] },
+    async () => costumesEnabled
+      ? recognizeCostumes(imageBuffer, animePersons, animeFaces, cfg, targets?.costume) : [],
+  ]);
 
   return {
     ocr,

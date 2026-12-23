@@ -51,7 +51,7 @@ async function tryLoad(modelsDir: string, name: ModelName, label: string): Promi
     return null;
   }
   try {
-    const session = await ort.InferenceSession.create(p, { intraOpNumThreads: 4, graphOptimizationLevel: "all" });
+    const session = await ort.InferenceSession.create(p, { graphOptimizationLevel: "all" });
     console.log(`Model loaded - name: ${label}, inputs: ${session.inputNames.join(",")}, outputs: ${session.outputNames.length}`);
     return session;
   } catch (e: any) {

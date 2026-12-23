@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const {spawn} = require('node:child_process');
+const {cpuCapacity} = require('../server/src/inference-capacity');
 
 function runtimePath() {
   if (process.platform !== 'win32') return process.execPath;
@@ -32,7 +33,10 @@ function runtimePath() {
 }
 
 function launch(executable, args) {
-  const child = spawn(executable, args, {stdio: 'inherit'});
+  // Set before Node starts: its shared pool must leave room for Sharp and DNS.
+  const env = {...process.env};
+  if (!env.UV_THREADPOOL_SIZE) env.UV_THREADPOOL_SIZE = String(cpuCapacity(os.availableParallelism()).poolSize);
+  const child = spawn(executable, args, {stdio: 'inherit', env});
   // On Windows the child receives console Ctrl+C itself. On POSIX also
   // forward signals sent directly to the launcher (e.g. by a service manager).
   for (const sig of ['SIGTERM', 'SIGINT']) {
@@ -44,9 +48,12 @@ function launch(executable, args) {
 
 if (require.main === module) {
   try {
-    const executable = runtimePath();
-    if (process.argv[2] === '--print-runtime') console.log(executable);
-    else launch(executable, process.argv.slice(2));
+    if (process.argv[2] === '--print-pool-size') console.log(cpuCapacity(os.availableParallelism()).poolSize);
+    else {
+      const executable = runtimePath();
+      if (process.argv[2] === '--print-runtime') console.log(executable);
+      else launch(executable, process.argv.slice(2));
+    }
   } catch (err) {
     console.error(`ImageAnalyzer runtime launch failed: ${err.message}`);
     process.exitCode = 1;

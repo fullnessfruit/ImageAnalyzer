@@ -16,7 +16,7 @@ import { initOCR, parseSearchLists } from "../server/src/ocr";
 import { loadModels } from "../server/src/inference";
 import { analyzeImage, prepareFaceVerifier } from "../server/src/analyze";
 import { loadConfig } from "../server/src/config";
-import { appendAnalysisLog } from "../server/src/analysis-log";
+import { appendAnalysisLog, logInferenceResources } from "../server/src/analysis-log";
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const SUPPORTED_EXT = new Set([".jpg", ".jpeg", ".png", ".bmp", ".webp"]);
@@ -30,6 +30,7 @@ async function main() {
   }
 
   const abs = path.resolve(PROJECT_ROOT, target);
+  logInferenceResources({ mode: "cli" });
   const files = fs.statSync(abs).isDirectory()
     ? fs.readdirSync(abs).filter((f) => SUPPORTED_EXT.has(path.extname(f).toLowerCase())).map((f) => path.join(abs, f))
     : [abs];

@@ -1,5 +1,6 @@
 @echo off
 setlocal
+if not defined UV_THREADPOOL_SIZE for /f "usebackq delims=" %%T in (`node scripts\vision-node.cjs --print-pool-size`) do set "UV_THREADPOOL_SIZE=%%T"
 :run
 call :worker %*
 echo [%date% %time%] Worker exited with code %errorlevel%. Retrying in 10 minutes. Close this window to stop.

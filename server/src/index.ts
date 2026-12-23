@@ -31,7 +31,7 @@ import { initOCR, parseSearchLists, isOcrReady } from "./ocr";
 import { loadModels, hasArcFace, hasFaceVerifier, hasCcip, hasWdTagger } from "./inference";
 import { analyzeImage, prepareFaceVerifier } from "./analyze";
 import { loadConfig, PROJECT_ROOT } from "./config";
-import { appendAnalysisLog } from "./analysis-log";
+import { appendAnalysisLog, logInferenceResources } from "./analysis-log";
 
 const MODELS_DIR = path.join(PROJECT_ROOT, "models");
 const DB_DIR = path.join(PROJECT_ROOT, "db");
@@ -48,6 +48,7 @@ export const OCR_ONLY =
   process.argv.includes("--ocr-only") || process.env.IMAGEANALYZER_OCR_ONLY === "1";
 
 async function main() {
+  logInferenceResources({ mode: "http" });
   console.log("Initializing ImageAnalyzer server...");
 
   if (OCR_ONLY) console.log("OCR-only mode - vision models are neither downloaded nor loaded");

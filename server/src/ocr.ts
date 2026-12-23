@@ -20,6 +20,7 @@ import fs from "fs";
 import { getModelPath } from "./model-downloader";
 import { checkCancellation } from "./job-cancellation";
 import { loadV5Session } from "./ocr-model-cache";
+import { parallelTasks } from "./inference-scheduling";
 
 // ============================================================
 // 상태
@@ -62,7 +63,7 @@ export async function initOCR(modelsDir: string): Promise<void> {
     console.warn(`OCR detection model missing - path: ${detPath} (OCR 비활성)`);
     return;
   }
-  detSession = await ort.InferenceSession.create(detPath, { intraOpNumThreads: 4 });
+  detSession = await ort.InferenceSession.create(detPath);
 
   for (const [kind, model, dict, channelOrder] of [
     ["v5", "ocr-rec-v5", "ocr-dict-v5", "bgr"],
@@ -78,7 +79,7 @@ export async function initOCR(modelsDir: string): Promise<void> {
 
     const session = kind === "v5"
       ? await loadV5Session(recPath)
-      : await ort.InferenceSession.create(recPath, { intraOpNumThreads: 4 });
+      : await ort.InferenceSession.create(recPath);
     // PaddleOCR은 use_space_char=True로 내보내면 사전 끝에 공백이 붙는다.
     // 클래스 수 = 사전 + 공백 + blank 이므로 공백을 명시적으로 추가해야 인덱스가 어긋나지 않는다.
     const chars = fs
@@ -892,10 +893,9 @@ export async function performOCR(
   }
 
   const tRec = Date.now();
-  const latticesByKind = new Map<RecKind, Lattice[]>();
-  for (const kind of setsByKind.keys()) {
-    latticesByKind.set(kind, await recognizeBatch(recModels.get(kind)!, strips));
-  }
+  const kinds = [...setsByKind.keys()];
+  const recognized = await parallelTasks(kinds.map(kind => () => recognizeBatch(recModels.get(kind)!, strips)));
+  const latticesByKind = new Map<RecKind, Lattice[]>(kinds.map((kind, i) => [kind, recognized[i]]));
   let recMs = Date.now() - tRec;
 
   // 파트 하나의 점수 = 표현 가능한 모든 모델 × 모든 격자 × 모든 표기 변형 중 최대값.
@@ -1036,9 +1036,8 @@ export async function performOCR(
     stripMs += Date.now() - tRotStrip;
     if (rotatedStrips.length > 0) {
       const tRotRec = Date.now();
-      for (const kind of setsByKind.keys()) {
-        latticesByKind.get(kind)!.push(...(await recognizeBatch(recModels.get(kind)!, rotatedStrips)));
-      }
+      const rotatedLattices = await parallelTasks(kinds.map(kind => () => recognizeBatch(recModels.get(kind)!, rotatedStrips)));
+      for (const [i, kind] of kinds.entries()) latticesByKind.get(kind)!.push(...rotatedLattices[i]);
       recMs += Date.now() - tRotRec;
       strips.push(...rotatedStrips);
       ({ detail, found, matchedKeywords } = evaluateSearchLists(searchLists, scorePart, opts.scoreThreshold));
