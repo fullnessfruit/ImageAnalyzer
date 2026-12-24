@@ -39,6 +39,26 @@ test('failed analysis is retried for a duplicate image', async () => {
   assert.equal(calls, 2);
 });
 
+test('simultaneous duplicate images share in-flight work and failures do not remain cached', async () => {
+  const cache = new JobImageCache();
+  let calls = 0;
+  const pending = Promise.withResolvers();
+  const run = () => { calls++; return pending.promise; };
+  const a = cache.getOrAnalyze('same', 'first', run);
+  const b = cache.getOrAnalyze('same', 'second', run);
+  const rejected = Promise.all([assert.rejects(a, /failed/), assert.rejects(b, /failed/)]);
+  pending.reject(new Error('failed'));
+  await rejected;
+  assert.equal(calls, 1);
+  const [c, d] = await Promise.all([
+    cache.getOrAnalyze('same', 'third', async () => { calls++; return ['ok']; }),
+    cache.getOrAnalyze('same', 'fourth', async () => { throw new Error('must reuse'); }),
+  ]);
+  assert.equal(calls, 2);
+  assert.deepEqual(c.result, d.result);
+  assert.equal(d.reusedFromImageUrl, 'third');
+});
+
 test('URL results are reused for seven days only with the same analysis inputs', () => {
   let now = 1000;
   const cache = new TimedImageResultCache(undefined, () => now);
@@ -68,4 +88,19 @@ test('expired URL results are pruned from memory', () => {
   cache.prune();
   assert.equal(cache.get('url-a', 'query'), undefined);
   assert.deepEqual(cache.get('url-b', 'query')?.result, ['b']);
+});
+
+test('prefetch hints track all conditions for a URL without authorizing reuse across conditions', () => {
+  let now=0;
+  const cache=new TimedImageResultCache(10,()=>now);
+  cache.set('image','first',['old'],'a',1,'broker-a');
+  now=5;cache.set('image','second',['new'],'b',1,'broker-b');
+  assert.equal(cache.hasFreshUrl('image'),true);
+  assert.equal(cache.get('image','different'),undefined);
+  now=11;assert.equal(cache.hasFreshUrl('image'),true);
+  cache.sync({'broker-b':{since:15,until:30}});
+  assert.equal(cache.hasFreshUrl('image'),false);
+  cache.set('image','second',['renewed'],'c',1);
+  assert.equal(cache.hasFreshUrl('image'),true);
+  now=22;cache.prune();assert.equal(cache.hasFreshUrl('image'),false);
 });

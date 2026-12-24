@@ -3,6 +3,7 @@ import { checkCancellation, jobSignal, withCancellationSignal } from "./job-canc
 import { cpuCapacity } from "./inference-capacity";
 import { ResourceMonitor, ResourceSnapshot } from "./resource-monitor";
 import { AdaptiveInference } from "./adaptive-inference";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 
 /** Conservative ceilings, not a promise that every model scales with CPU count. */
 export function executionProfile(cpus: number, memory: number, requested = "auto", poolSize = 4) {
@@ -21,6 +22,8 @@ const controller = new AdaptiveInference(inferenceProfile.maximum, inferenceProf
 const monitor = new ResourceMonitor();
 let monitoring = false;
 let demandedAt = 0;
+let externalDemand = false;
+export function setParallelDemand(demand: boolean) { externalDemand = demand; }
 let priorityError: string | undefined;
 const observers = new Set<(status: ReturnType<typeof inferenceResources>) => void>();
 function admissionLimit(s: ResourceSnapshot) {
@@ -34,6 +37,7 @@ export function inferenceResources() {
   const resources = monitor.current();
   return { ...inferenceProfile, concurrency: admissionLimit(resources), decision: controller.decision,
     activeInferences: inferenceQueue.activeCount, waitingInferences: inferenceQueue.pending,
+    activeImages: imageQueue.activeCount, waitingImages: imageQueue.pending,
     executionProvider: "cpu", priorityError, resources };
 }
 
@@ -49,8 +53,9 @@ export function startInferenceMonitoring() {
   let lastLog = 0;
   let lastAdmission = inferenceConcurrency();
   monitor.start((sample: ResourceSnapshot) => {
-    controller.update(sample, inferenceQueue.runnablePending || (inferenceQueue.activeCount > 0 && sample.at - demandedAt < 10000));
+    controller.update(sample, externalDemand || inferenceQueue.runnablePending || imageQueue.runnablePending || (inferenceQueue.activeCount > 0 && sample.at - demandedAt < 10000));
     inferenceQueue.refresh();
+    imageQueue.refresh();
     const status = inferenceResources();
     const changed = status.concurrency !== lastAdmission;
     if (changed) console.log(`[${new Date().toISOString()}] Inference capacity changed - concurrent: ${status.concurrency}/${status.maximum}, reason: ${status.concurrency === 0 ? "memory-pause" : status.decision.reason}, otherCpuPercent: ${sample.otherCpuPercent?.toFixed(1) ?? "unknown"}, availableMemoryMiB: ${Math.floor(sample.availableMemoryBytes / 1024 ** 2)}`);
@@ -74,19 +79,20 @@ interface WaitingRun {
   detach: () => void;
 }
 
-/** One process-wide ONNX budget, with no simultaneous Run on the same session. */
+/** CPU ONNX sessions support concurrent Run; each call owns its inputs and RunOptions. */
 export class InferenceQueue {
-  private active = new Set<object>();
+  private active = new Set<WaitingRun>();
   private waiting: WaitingRun[] = [];
   constructor(private readonly limit: () => number, private readonly memoryDone?: (before: number, after: number) => void,
     private readonly demand?: () => void, private readonly pendingChanged?: (pending: number) => void) {}
   get pending() { return this.waiting.length; }
   get activeCount() { return this.active.size; }
-  get runnablePending() { return this.waiting.some(entry => !this.active.has(entry.key)); }
+  get runnablePending() { return this.waiting.length > 0; }
   refresh() { this.drain(); }
 
   run<T>(key: object, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
+    const execute = AsyncResource.bind(operation);
     return new Promise<T>((resolve, reject) => {
       const abort = () => {
         const index = this.waiting.indexOf(entry);
@@ -100,21 +106,21 @@ export class InferenceQueue {
         key,
         detach: () => signal?.removeEventListener("abort", abort),
         start: () => {
-          this.active.add(key);
+          this.active.add(entry);
           const memory = this.memoryDone ? process.memoryUsage.rss() : 0;
           // operation captures its own signal; another job may release this slot.
           void Promise.resolve().then(() => {
             signal?.throwIfAborted();
-            return operation();
+            return execute();
           }).then(resolve, reject).finally(() => {
             this.memoryDone?.(memory, process.memoryUsage.rss());
-            this.active.delete(key);
+            this.active.delete(entry);
             this.drain();
           });
         },
       };
       this.waiting.push(entry);
-      if (!this.active.has(key) && this.active.size >= this.limit()) this.demand?.();
+      if (this.active.size >= this.limit()) this.demand?.();
       signal?.addEventListener("abort", abort, { once: true });
       this.drain();
     });
@@ -123,9 +129,8 @@ export class InferenceQueue {
   private drain() {
     try {
       while (this.active.size < this.limit()) {
-        const index = this.waiting.findIndex(entry => !this.active.has(entry.key));
-        if (index < 0) return;
-        const [entry] = this.waiting.splice(index, 1);
+        const entry = this.waiting.shift();
+        if (!entry) return;
         entry.detach();
         entry.start();
       }
@@ -133,8 +138,23 @@ export class InferenceQueue {
   }
 }
 
+const keepWaitingAlive = () => monitor.keepAlive(inferenceQueue.pending > 0 || imageQueue.pending > 0);
 export const inferenceQueue = new InferenceQueue(inferenceConcurrency, (before, after) => controller.observeMemory(before, after),
-  () => { demandedAt = Date.now(); }, pending => monitor.keepAlive(pending > 0));
+  () => { demandedAt = Date.now(); }, keepWaitingAlive);
+const imageQueue = new InferenceQueue(inferenceConcurrency, undefined, undefined, keepWaitingAlive);
+const imageScope = new AsyncLocalStorage<boolean>();
+
+/** Bound decoded images/lattices across worker jobs and concurrent HTTP requests. */
+export function runImageTask<T>(work: () => Promise<T>): Promise<T> {
+  if (imageScope.getStore()) return work();
+  startInferenceMonitoring();
+  const signal = jobSignal();
+  return imageQueue.run({}, () => withOptionalSignal(signal, () => imageScope.run(true, work)), signal);
+}
+
+function withOptionalSignal<T>(signal: AbortSignal | undefined, work: () => Promise<T>) {
+  return signal ? withCancellationSignal(signal, work) : work();
+}
 
 /** Preserve input order and finish all started branches before returning an error. */
 export async function parallelTasks<T extends unknown[]>(

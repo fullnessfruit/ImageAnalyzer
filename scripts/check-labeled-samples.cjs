@@ -2,8 +2,9 @@
 const fs = require("fs");
 const path = require("path");
 const { initDB } = require("../server/dist/db.js");
-const { loadModels } = require("../server/dist/inference.js");
-const { initOCR, parseSearchLists } = require("../server/dist/ocr.js");
+const { loadAnalysisModels } = require("../server/dist/analysis-init.js");
+const {parallelTasks, runImageTask} = require("../server/dist/inference-scheduling.js");
+const { parseSearchLists } = require("../server/dist/ocr.js");
 const { analyzeImage } = require("../server/dist/analyze.js");
 const { registeredKinds, selectNamedMatches, foundNames } = require("../server/dist/named-analysis.js");
 const { loadConfig } = require("../server/dist/config.js");
@@ -18,8 +19,7 @@ async function main() {
   if (!files.length || (requested.size && files.length !== requested.size)) throw new Error("Unknown labeled sample filename");
 
   initDB(path.join(root, "db"));
-  await loadModels(path.join(root, "models"));
-  await initOCR(path.join(root, "models"));
+  await loadAnalysisModels(path.join(root, "models"), true);
 
   const cfg = loadConfig();
   cfg.candidates = { ...cfg.candidates, enabled: false };
@@ -28,7 +28,7 @@ async function main() {
   const registered = registeredKinds();
 
   let failed = 0;
-  for (const file of files) {
+  await parallelTasks(files.map(file => () => runImageTask(async () => {
     const label = labels.images[file];
     const imagePath = path.join(root, "sample", file);
     const expectedFaces = label.faceChecks || [];
@@ -41,7 +41,7 @@ async function main() {
     const terms = [...new Set([...expectedOcr, ...optional, ...absentOcr])];
     const errors = [];
     try {
-      const image = fs.readFileSync(imagePath);
+      const image = await fs.promises.readFile(imagePath);
       const result = await analyzeImage(image, terms.length ? parseSearchLists(terms.join("\n")) : [], cfg);
       const foundFaces = [...new Set(result.faces.map(face => face.name))];
       const foundCharacters = [...new Set(result.characters.map(character => character.name))];
@@ -68,7 +68,7 @@ async function main() {
       console.error(`Labeled sample failed - ${JSON.stringify({ file, errors })}`);
     }
     if (errors.length) failed++;
-  }
+  })));
   console.log(`Labeled sample summary - images: ${files.length}, failed: ${failed}`);
   if (failed) process.exitCode = 1;
 }

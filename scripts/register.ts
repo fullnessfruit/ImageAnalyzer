@@ -16,6 +16,7 @@
  */
 
 import path from "path";
+import { parallelTasks, runImageTask } from "../server/src/inference-scheduling";
 import fs from "fs";
 import { initDB, isImageRegistered, insertEmbedding, countEmbeddings, Kind, Space } from "../server/src/db";
 import { ensureModelsDownloaded } from "../server/src/model-downloader";
@@ -54,13 +55,20 @@ function largest(dets: Detection[]): Detection | null {
   return dets.reduce((a, b) => (a.box[2] * a.box[3] >= b.box[2] * b.box[3] ? a : b));
 }
 
+const alignments = new WeakMap<Buffer, Promise<Buffer | null>>();
+function sharedAlignment(buffer: Buffer) {
+  let result = alignments.get(buffer);
+  if (!result) { result = alignedRegisteredFace(buffer); alignments.set(buffer, result); }
+  return result;
+}
+
 async function extractFace(buffer: Buffer): Promise<Float32Array | null> {
-  const aligned = await alignedRegisteredFace(buffer);
+  const aligned = await sharedAlignment(buffer);
   return aligned ? extractFaceEmbedding(aligned) : null;
 }
 
 async function extractFaceVerifier(buffer: Buffer): Promise<Float32Array | null> {
-  const aligned = await alignedRegisteredFace(buffer);
+  const aligned = await sharedAlignment(buffer);
   return aligned ? extractFaceVerifierEmbedding(aligned) : null;
 }
 
@@ -73,11 +81,11 @@ async function extractCharacter(buffer: Buffer): Promise<Float32Array | null> {
 }
 
 async function extractCostume(buffer: Buffer): Promise<Float32Array | null> {
-  const persons = await detectAnimePersons(buffer);
+  const [persons, faces] = await parallelTasks([
+    () => detectAnimePersons(buffer), () => detectAnimeFaces(buffer),
+  ]);
   const best = largest(persons);
   const box: Box | null = best ? best.box : null;
-
-  const faces = await detectAnimeFaces(buffer);
   const heads = (box ? detectionsInside(box, faces) : faces).map((f) => f.box);
 
   // 머리·얼굴을 지워야 착용자 신원이 벡터에 섞이지 않는다.
@@ -100,55 +108,68 @@ const SPECS: Record<string, KindSpec> = {
   costume: { kind: "costume", space: "wdtag", dir: "costumes", extract: extractCostume },
 };
 
-async function registerKind(spec: KindSpec): Promise<void> {
-  const root = path.join(PROJECT_ROOT, "data", spec.dir);
-  if (!fs.existsSync(root)) {
-    console.log(`[${spec.kind}] directory not found - path: ${root}`);
-    return;
-  }
-
-  const names = fs.readdirSync(root).filter((f) => fs.statSync(path.join(root, f)).isDirectory());
-  if (names.length === 0) {
-    console.log(`[${spec.kind}] no subfolders in ${root} (폴더명이 이름이 된다)`);
-    return;
-  }
-
-  let registered = 0;
-  let skipped = 0;
-  let failed = 0;
-
-  for (const name of names) {
-    const dir = path.join(root, name);
-    const images = fs.readdirSync(dir).filter((f) => SUPPORTED_EXT.has(path.extname(f).toLowerCase()));
-
-    for (const file of images) {
-      const abs = path.join(dir, file);
-      const rel = path.relative(PROJECT_ROOT, abs).replace(/\\/g, "/");
-
-      if (isImageRegistered(spec.kind, rel)) {
-        skipped++;
-        continue;
-      }
-
-      console.log(`[${spec.kind}] ${name} - ${file}`);
-      try {
-        const embedding = await spec.extract(fs.readFileSync(abs));
-        if (!embedding) {
-          failed++;
-          continue;
-        }
-        insertEmbedding(spec.kind, spec.space, name, rel, embedding);
-        registered++;
-      } catch (e: any) {
-        console.error(`  failed - path: ${rel}, error: ${e.message}`);
-        failed++;
+async function registerKinds(specs: KindSpec[]): Promise<void> {
+  const work = new Map<string, {spec: KindSpec; name: string; rel: string}[]>();
+  const counts = new Map(specs.map(spec => [spec.kind, { registered: 0, skipped: 0, failed: 0 }]));
+  for (const spec of specs) {
+    const root = path.join(PROJECT_ROOT, "data", spec.dir);
+    if (!fs.existsSync(root)) {
+      console.log(`[${spec.kind}] directory not found - path: ${root}`);
+      continue;
+    }
+    const names = fs.readdirSync(root).filter(file => fs.statSync(path.join(root, file)).isDirectory());
+    if (!names.length) console.log(`[${spec.kind}] no subfolders in ${root} (폴더명이 이름이 된다)`);
+    for (const name of names) {
+      const dir = path.join(root, name);
+      for (const file of fs.readdirSync(dir).filter(file => SUPPORTED_EXT.has(path.extname(file).toLowerCase()))) {
+        const abs = path.join(dir, file);
+        const rel = path.relative(PROJECT_ROOT, abs).split(path.sep).join("/");
+        if (isImageRegistered(spec.kind, rel)) { counts.get(spec.kind)!.skipped++; continue; }
+        const entries = work.get(abs) || [];
+        entries.push({spec, name, rel}); work.set(abs, entries);
       }
     }
   }
-
-  console.log(
-    `Register done - kind: ${spec.kind}, registered: ${registered}, skipped: ${skipped}, failed: ${failed}, total: ${countEmbeddings(spec.kind)}`,
-  );
+  const prepared = await parallelTasks([...work].map(([file, entries]) => () => runImageTask(async () => {
+    let image: Buffer;
+    try { image = await fs.promises.readFile(file); }
+    catch (error: any) {
+      for (const {spec, rel} of entries) {
+        counts.get(spec.kind)!.failed++;
+        console.error(`Registration failed - kind: ${spec.kind}, path: ${rel}, error: ${error.message}`);
+      }
+      return [];
+    }
+    // Primary and verifier registration share the file decode, detection and alignment.
+    return parallelTasks(entries.map(({spec, name, rel}) => async () => {
+      const count = counts.get(spec.kind)!;
+      console.log(`[${spec.kind}] ${name} - ${path.basename(file)}`);
+      try {
+        const embedding = await spec.extract(image);
+        if (!embedding) { count.failed++; return; }
+        return {spec, name, rel, embedding};
+      } catch (error: any) {
+        count.failed++;
+        console.error(`Registration failed - kind: ${spec.kind}, path: ${rel}, error: ${error.message}`);
+      }
+    }));
+  })));
+  // Commit in scan order so gallery ordering does not depend on inference timing.
+  for (const entry of prepared.flat()) {
+    if (!entry) continue;
+    const {spec, name, rel, embedding} = entry;
+    try {
+      insertEmbedding(spec.kind, spec.space, name, rel, embedding);
+      counts.get(spec.kind)!.registered++;
+    } catch (error: any) {
+      counts.get(spec.kind)!.failed++;
+      console.error(`Registration failed - kind: ${spec.kind}, path: ${rel}, error: ${error.message}`);
+    }
+  }
+  for (const spec of specs) {
+    const count = counts.get(spec.kind)!;
+    console.log(`Register done - kind: ${spec.kind}, registered: ${count.registered}, skipped: ${count.skipped}, failed: ${count.failed}, total: ${countEmbeddings(spec.kind)}`);
+  }
 }
 
 async function main() {
@@ -167,7 +188,7 @@ async function main() {
     throw new Error("Face verifier model unavailable; registration would leave the face gallery incomplete");
   }
 
-  for (const spec of targets) await registerKind(spec);
+  await registerKinds(targets);
 }
 
 main()

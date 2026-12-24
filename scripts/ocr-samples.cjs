@@ -1,5 +1,6 @@
 /** Run the real OCR models against locally labeled keyword-presence images. */
 const fs = require("fs");
+const {parallelTasks, runImageTask} = require("../server/dist/inference-scheduling.js");
 const path = require("path");
 const { initOCR, parseSearchLists, performOCR } = require("../server/dist/ocr.js");
 const { loadConfig } = require("../server/dist/config.js");
@@ -11,13 +12,14 @@ const extensions = new Set([".jpg", ".jpeg", ".png", ".bmp", ".webp"]);
 async function main() {
   await initOCR(path.join(root, "models"));
   const ocrConfig = loadConfig().ocr;
+  const tasks = [];
   let checked = 0;
   let failures = 0;
 
   async function check(file, keyword, expected) {
     checked++;
     try {
-      const result = await performOCR(fs.readFileSync(file), parseSearchLists(keyword), ocrConfig);
+      const result = await performOCR(await fs.promises.readFile(file), parseSearchLists(keyword), ocrConfig);
       const found = result.found.includes(keyword);
       const score = result.detail[0]?.parts[0]?.score ?? 0;
       if (found !== expected) failures++;
@@ -37,7 +39,7 @@ async function main() {
       const keywordDir = path.join(dir, keyword);
       for (const file of fs.readdirSync(keywordDir).sort()) {
         if (!extensions.has(path.extname(file).toLowerCase())) continue;
-        await check(path.join(keywordDir, file), keyword, expected);
+        tasks.push(() => runImageTask(() => check(path.join(keywordDir, file), keyword, expected)));
       }
     }
   }
@@ -50,9 +52,10 @@ async function main() {
     ["HUu0SMKaYAASTg6.jpg", "アクリル"],
   ]) {
     const image = path.join(sampleDir, "keyword-absent", "あぐり", filename);
-    if (fs.existsSync(image)) await check(image, keyword, true);
+    if (fs.existsSync(image)) tasks.push(() => runImageTask(() => check(image, keyword, true)));
   }
 
+  await parallelTasks(tasks);
   if (checked === 0) throw new Error("No OCR sample images found");
   console.log(`OCR sample summary - checked: ${checked}, failures: ${failures}`);
   if (failures > 0) process.exitCode = 1;

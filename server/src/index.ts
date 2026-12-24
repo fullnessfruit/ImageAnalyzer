@@ -25,11 +25,12 @@ import path from "path";
 import fs from "fs";
 import nodeCrypto from "crypto";
 
+import { loadAnalysisModels } from "./analysis-init";
 import { initDB, countEmbeddings } from "./db";
 import { ensureModelsDownloaded } from "./model-downloader";
-import { initOCR, parseSearchLists, isOcrReady } from "./ocr";
-import { loadModels, hasArcFace, hasFaceVerifier, hasCcip, hasWdTagger } from "./inference";
-import { analyzeImage, prepareFaceVerifier } from "./analyze";
+import { parseSearchLists, isOcrReady } from "./ocr";
+import { hasArcFace, hasFaceVerifier, hasCcip, hasWdTagger } from "./inference";
+import { analyzeImage } from "./analyze";
 import { loadConfig, PROJECT_ROOT } from "./config";
 import { appendAnalysisLog, logInferenceResources } from "./analysis-log";
 
@@ -57,9 +58,7 @@ async function main() {
   initDB(DB_DIR);
   // 비전 세션을 만들지 않는다. 탐지기는 세션이 없으면 빈 배열을 돌려주도록 되어 있어
   // analyzeImage는 그대로 통과하고 비전 결과 배열만 비게 된다.
-  if (!OCR_ONLY) await loadModels(MODELS_DIR);
-  if (!OCR_ONLY) await prepareFaceVerifier();
-  await initOCR(MODELS_DIR);
+  await loadAnalysisModels(MODELS_DIR, !OCR_ONLY);
 
   if (!OCR_ONLY) {
     console.log(
