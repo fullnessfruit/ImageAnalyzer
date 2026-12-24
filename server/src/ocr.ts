@@ -20,7 +20,7 @@ import fs from "fs";
 import { getModelPath } from "./model-downloader";
 import { checkCancellation } from "./job-cancellation";
 import { loadV5Session } from "./ocr-model-cache";
-import { parallelTasks } from "./inference-scheduling";
+import { parallelTasks, runImageTask } from "./inference-scheduling";
 
 // ============================================================
 // 상태
@@ -63,38 +63,44 @@ export async function initOCR(modelsDir: string): Promise<void> {
     console.warn(`OCR detection model missing - path: ${detPath} (OCR 비활성)`);
     return;
   }
-  detSession = await ort.InferenceSession.create(detPath);
-
-  for (const [kind, model, dict, channelOrder] of [
+  const models = [
     ["v5", "ocr-rec-v5", "ocr-dict-v5", "bgr"],
     ["ja", "ocr-rec-ja", "ocr-dict-ja", "rgb"],
     ["ko", "ocr-rec-ko", "ocr-dict-ko", "rgb"],
-  ] as const) {
-    const recPath = getModelPath(modelsDir, model);
-    const dictPath = getModelPath(modelsDir, dict);
-    if (!fs.existsSync(recPath) || !fs.existsSync(dictPath)) {
-      console.warn(`OCR rec model missing - model: ${kind}`);
-      continue;
-    }
+  ] as const;
+  const [det, recognized] = await parallelTasks([
+    () => ort.InferenceSession.create(detPath),
+    () => parallelTasks(models.map(([kind, model, dict, channelOrder]) => async () => {
+      const recPath = getModelPath(modelsDir, model);
+      const dictPath = getModelPath(modelsDir, dict);
+      if (!fs.existsSync(recPath) || !fs.existsSync(dictPath)) {
+        console.warn(`OCR rec model missing - model: ${kind}`);
+        return null;
+      }
 
-    const session = kind === "v5"
-      ? await loadV5Session(recPath)
-      : await ort.InferenceSession.create(recPath);
-    // PaddleOCR은 use_space_char=True로 내보내면 사전 끝에 공백이 붙는다.
-    // 클래스 수 = 사전 + 공백 + blank 이므로 공백을 명시적으로 추가해야 인덱스가 어긋나지 않는다.
-    const chars = fs
-      .readFileSync(dictPath, "utf-8")
-      .split("\n")
-      .map((l) => l.replace(/\r$/, ""))
-      .filter((l) => l.length > 0);
-    chars.push(" ");
+      const session = kind === "v5"
+        ? await loadV5Session(recPath)
+        : await ort.InferenceSession.create(recPath);
+      // PaddleOCR은 use_space_char=True로 내보내면 사전 끝에 공백이 붙는다.
+      // 클래스 수 = 사전 + 공백 + blank 이므로 공백을 명시적으로 추가해야 인덱스가 어긋나지 않는다.
+      const chars = fs
+        .readFileSync(dictPath, "utf-8")
+        .split("\n")
+        .map((l) => l.replace(/\r$/, ""))
+        .filter((l) => l.length > 0);
+      chars.push(" ");
 
-    const charIndex = new Map<string, number>();
-    for (let i = 0; i < chars.length; i++) if (!charIndex.has(chars[i])) charIndex.set(chars[i], i + 1);
+      const charIndex = new Map<string, number>();
+      for (let i = 0; i < chars.length; i++) if (!charIndex.has(chars[i])) charIndex.set(chars[i], i + 1);
 
-    recModels.set(kind, { session, charIndex, classChars: ["", ...chars], classCount: chars.length + 1, channelOrder });
-    console.log(`OCR rec loaded - model: ${kind}, covers: ${REC_COVERAGE[kind]}, classes: ${chars.length + 1}`);
-  }
+      const rec = { session, charIndex, classChars: ["", ...chars], classCount: chars.length + 1, channelOrder };
+      console.log(`OCR rec loaded - model: ${kind}, covers: ${REC_COVERAGE[kind]}, classes: ${chars.length + 1}`);
+      return [kind, rec] as const;
+    })),
+  ], 2);
+  detSession = det;
+  recModels.clear();
+  for (const entry of recognized) if (entry) recModels.set(...entry);
 
   console.log(`OCR ready - det: yes, rec: ${[...recModels.keys()].map((l) => `${l}(${REC_COVERAGE[l]})`).join(", ")}`);
 }
@@ -253,16 +259,14 @@ async function enlargedSmallImageTiles(src: RawSrc): Promise<RawSrc[]> {
 
   const tileWidth = Math.ceil(src.width * SMALL_IMAGE_TILE_FRACTION);
   const tileHeight = Math.ceil(src.height * SMALL_IMAGE_TILE_FRACTION);
-  const tiles: RawSrc[] = [];
-  for (const top of new Set([0, src.height - tileHeight])) {
-    for (const left of new Set([0, src.width - tileWidth])) {
-      // sharp는 extract/resize를 한 파이프라인에서 요청 순서대로 실행하지 않을 수 있다.
-      // 원본 좌표에서 먼저 잘라 별도 raw 파이프라인으로 확대한 뒤 검출한다.
-      const cropped = await fromRaw(src).extract({ left, top, width: tileWidth, height: tileHeight }).raw().toBuffer();
-      tiles.push(await enlargeRaw({ buf: cropped, width: tileWidth, height: tileHeight }));
-    }
-  }
-  return tiles;
+  const coordinates = [...new Set([0, src.height - tileHeight])].flatMap(top =>
+    [...new Set([0, src.width - tileWidth])].map(left => ({left, top})));
+  return parallelTasks(coordinates.map(({left, top}) => async () => {
+    // sharp는 extract/resize를 한 파이프라인에서 요청 순서대로 실행하지 않을 수 있다.
+    // 원본 좌표에서 먼저 잘라 별도 raw 파이프라인으로 확대한 뒤 검출한다.
+    const cropped = await fromRaw(src).extract({ left, top, width: tileWidth, height: tileHeight }).raw().toBuffer();
+    return enlargeRaw({ buf: cropped, width: tileWidth, height: tileHeight });
+  }));
 }
 
 async function detectAtScale(src: RawSrc, limitSide: number): Promise<TextBox[]> {
@@ -434,8 +438,7 @@ async function detectTextRegions(src: RawSrc, scales: number[]): Promise<TextBox
     if (!effective.some((e) => Math.abs(e - s) / e < 0.15)) effective.push(s);
   }
 
-  const all: TextBox[] = [];
-  for (const s of effective) all.push(...(await detectAtScale(src, s)));
+  const all = (await parallelTasks(effective.map(scale => () => detectAtScale(src, scale)))).flat();
 
   all.sort((a, b) => b.score - a.score);
   const kept: TextBox[] = [];
@@ -550,9 +553,9 @@ async function recognizeBatch(model: RecModel, strips: Strip[]): Promise<Lattice
   const order = strips.map((s, i) => i).sort((a, b) => strips[a].width - strips[b].width);
   const lattices: Lattice[] = new Array(strips.length);
 
-  for (let start = 0; start < order.length; start += REC_BATCH) {
+  const groups = Array.from({length: Math.ceil(order.length / REC_BATCH)}, (_, i) => order.slice(i * REC_BATCH, (i + 1) * REC_BATCH));
+  await parallelTasks(groups.map(group => async () => {
     checkCancellation();
-    const group = order.slice(start, start + REC_BATCH);
     const maxW = Math.max(...group.map((i) => strips[i].width));
     const px = REC_HEIGHT * maxW;
 
@@ -569,7 +572,7 @@ async function recognizeBatch(model: RecModel, strips: Strip[]): Promise<Lattice
     });
     const out = results[model.session.outputNames[0]];
     const dims = out.dims as number[];
-    if (dims.length !== 3) continue;
+    if (dims.length !== 3) return;
 
     const [, T, C] = dims;
     if (C !== model.classCount) {
@@ -580,7 +583,7 @@ async function recognizeBatch(model: RecModel, strips: Strip[]): Promise<Lattice
       const realT = Math.max(1, Math.ceil((T * strips[idx].width) / maxW));
       lattices[idx] = { data: data.subarray(b * T * C, b * T * C + realT * C), T: realT, C };
     });
-  }
+  }));
 
   return lattices.filter(Boolean);
 }
@@ -673,13 +676,13 @@ async function buildStripsForRegion(
 }
 
 async function resizeAndChunkStrips(sources: { buf: Buffer; w: number; h: number }[], minStripWidth: number): Promise<Strip[]> {
-  const strips: Strip[] = [];
-  for (const s of sources) {
+  const results = await parallelTasks(sources.map(s => async () => {
+    const strips: Strip[] = [];
     const targetW = Math.max(8, Math.round(REC_HEIGHT * (s.w / s.h)));
 
     // 가장 짧은 검색어조차 담을 수 없을 만큼 좁은 스트립은 인식할 이유가 없다.
     // 48px 높이에서 문자당 12px 미만은 CJK로는 불가능한 밀도다.
-    if (targetW < minStripWidth) continue;
+    if (targetW < minStripWidth) return strips;
 
     const resized = await sharp(s.buf, { raw: { width: s.w, height: s.h, channels: 3 } })
       .resize(targetW, REC_HEIGHT, { fit: "fill" })
@@ -708,9 +711,9 @@ async function resizeAndChunkStrips(sources: { buf: Buffer; w: number; h: number
       }
       strips.push({ rgb: strip, width: cw });
     }
-  }
-
-  return strips;
+    return strips;
+  }));
+  return results.flat();
 }
 
 // ============================================================
@@ -813,7 +816,12 @@ export function evaluateSearchLists(searchLists: SearchList[], scorePart: (part:
   };
 }
 
-export async function performOCR(
+export function performOCR(imageBuffer: Buffer, searchLists: SearchList[], opts: { scoreThreshold: number; detScales: number[] }): Promise<OcrResult> {
+  if (searchLists.length === 0) return Promise.resolve({ found: [], matchedKeywords: [], detail: [], regions: 0 });
+  return runImageTask(() => performOcrImage(imageBuffer, searchLists, opts));
+}
+
+async function performOcrImage(
   imageBuffer: Buffer,
   searchLists: SearchList[],
   opts: { scoreThreshold: number; detScales: number[] },
@@ -833,11 +841,8 @@ export async function performOCR(
 
   const tDet = Date.now();
   const sources = [src, ...(await enlargedSmallImageTiles(src))];
-  const regions: { src: RawSrc; box: TextBox }[] = [];
-  for (const source of sources) {
-    checkCancellation();
-    for (const box of await detectTextRegions(source, opts.detScales)) regions.push({ src: source, box });
-  }
+  const regions = (await parallelTasks(sources.map(source => async () =>
+    (await detectTextRegions(source, opts.detScales)).map(box => ({ src: source, box }))))).flat();
   let detMs = Date.now() - tDet;
   if (regions.length === 0) {
     console.log(`[ocr] no text regions detected - scales: ${opts.detScales.join(",")}, tiles: ${sources.length - 1}, detMs: ${detMs}`);
@@ -857,11 +862,8 @@ export async function performOCR(
   // 영역부터 처리하므로 잘리는 것은 신뢰도가 낮은 영역이다.
   const tStrip = Date.now();
   const ranked = regions.sort((a, b) => b.box.score - a.box.score).slice(0, MAX_REGIONS);
-  const strips: Strip[] = [];
-  for (const region of ranked) {
-    checkCancellation();
-    strips.push(...(await buildStripsForRegion(region.src, region.box, minStripWidth, includeVerticalCells)));
-  }
+  const strips = (await parallelTasks(ranked.map(region => () =>
+    buildStripsForRegion(region.src, region.box, minStripWidth, includeVerticalCells)))).flat();
   let stripMs = Date.now() - tStrip;
 
   // 검색어를 표현할 수 있는 모델은 전부 돌리고 점수로 승부를 가린다.
@@ -1029,10 +1031,8 @@ export async function performOCR(
     detMs += Date.now() - tRotDet;
 
     const tRotStrip = Date.now();
-    const rotatedStrips: Strip[] = [];
-    for (const box of rotatedBoxes.sort((a, b) => b.score - a.score).slice(0, MAX_ROTATED_REGIONS)) {
-      rotatedStrips.push(...(await buildStripsForRegion(rotatedSrc, box, minStripWidth, false)));
-    }
+    const rotatedStrips = (await parallelTasks(rotatedBoxes.sort((a, b) => b.score - a.score).slice(0, MAX_ROTATED_REGIONS)
+      .map(box => () => buildStripsForRegion(rotatedSrc, box, minStripWidth, false)))).flat();
     stripMs += Date.now() - tRotStrip;
     if (rotatedStrips.length > 0) {
       const tRotRec = Date.now();

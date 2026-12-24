@@ -9,7 +9,7 @@ import { checkCancellation } from "./job-cancellation";
 import { performOCR, SearchList, OcrResult } from "./ocr";
 import { cosineSimilarity, matchGallery, scoreEntry } from "./matching";
 import { collectCandidate, CandidateConfig } from "./candidates";
-import { parallelTasks } from "./inference-scheduling";
+import { parallelTasks, runImageTask } from "./inference-scheduling";
 
 /** 후보 크롭이 쌓이는 곳. server/src 와 server/dist 어느 쪽에서 실행해도 프로젝트 루트를 가리킨다. */
 const DATA_DIR = path.resolve(__dirname, "..", "..", "data");
@@ -135,19 +135,20 @@ export async function prepareFaceVerifier(): Promise<void> {
   `).all() as {name: string; image_path: string; embedding: Uint8Array}[];
   const root = path.resolve(DATA_DIR, "faces") + path.sep;
   const put = db.prepare("INSERT OR REPLACE INTO temp.derived_verifiers VALUES (?, ?, ?, ?)");
-  for (const row of rows) {
+  await parallelTasks(rows.map(row => () => runImageTask(async () => {
     const filename = path.resolve(DATA_DIR, "..", row.image_path);
     const fail = () => new Error("Cannot verify the original approved face. Check the gallery and run npm run register:faces.");
     if (!filename.startsWith(root) || !(await fs.realpath(filename)).startsWith(root)) throw fail();
     const aligned = await alignedRegisteredFace(await fs.readFile(filename));
     if (!aligned) throw fail();
-    const primary = await extractFaceEmbedding(aligned);
+    const [primary, secondary] = await parallelTasks([
+      () => extractFaceEmbedding(aligned), () => extractFaceVerifierEmbedding(aligned),
+    ]);
     const original = new Float32Array(Uint8Array.from(row.embedding).buffer);
     if (!primary || primary.length !== original.length || !(cosineSimilarity(primary, original) >= 0.99999)) throw fail();
-    const secondary = await extractFaceVerifierEmbedding(aligned);
     if (!secondary) throw fail();
     put.run(row.image_path, row.name, row.embedding, Buffer.from(secondary.buffer, secondary.byteOffset, secondary.byteLength));
-  }
+  })));
   assertFaceVerifierReady();
 }
 
@@ -182,8 +183,7 @@ async function recognizeFaces(
   const verifier = new Map(verifierGallery.map((entry) => [entry.name, entry] as const));
 
   const raw = await loadRaw(imageBuffer);
-  const strong: Match[] = [];
-  const weak: Match[] = [];
+
   // Preserve the eight-pass budget and give 30–39px faces their existing priority.
   const minSide = (det: Detection) => Math.min(det.box[2], det.box[3]);
   const smallFaces = faces.filter(det => minSide(det) < MIN_FACE_SIZE);
@@ -202,11 +202,14 @@ async function recognizeFaces(
       : cfg.similarityThreshold.faceWeak;
   };
 
-  for (const det of faces) {
+  const results = await parallelTasks(faces.map(det => async () => {
+    const strong: Match[] = [];
+    const weak: Match[] = [];
+
     checkCancellation();
-    if (!det.landmarks) continue;
+    if (!det.landmarks) return { strong, weak };
     const small = det.box[2] < MIN_FACE_SIZE || det.box[3] < MIN_FACE_SIZE;
-    if (small && !retryFaces.has(det)) continue;
+    if (small && !retryFaces.has(det)) return { strong, weak };
     let recognitionRaw = raw;
     let recognitionDet = det;
     if (small) {
@@ -214,7 +217,7 @@ async function recognizeFaces(
       const rescanned = await redetectSmallFace(raw, det);
       const status = !rescanned ? "no-face" : faceQualityOk(rescanned.detection) ? "ready" : "pose-rejected";
       console.log(`[face-small] recheck - originalBox: ${JSON.stringify(det.box.map(Math.round))}, enlargedBox: ${JSON.stringify(rescanned?.detection.box.map(Math.round) ?? null)}, status: ${status}, ms: ${Date.now() - started}`);
-      if (status !== "ready" || !rescanned) continue;
+      if (status !== "ready" || !rescanned) return { strong, weak };
       recognitionRaw = rescanned.raw;
       recognitionDet = rescanned.detection;
     }
@@ -222,7 +225,7 @@ async function recognizeFaces(
 
     const aligned = alignFace(recognitionRaw, recognitionDet.landmarks!);
     const embedding = await extractFaceEmbedding(aligned);
-    if (!embedding) continue;
+    if (!embedding) return { strong, weak };
 
     // 측면·하향 얼굴은 5점 정합이 불안정하므로 더 높은 점수와 큰 신원 간격을 요구한다.
     // 원본 작은 얼굴은 재검출 후에도 포즈 품질을 통과해야 이 경로에 들어온다.
@@ -233,7 +236,7 @@ async function recognizeFaces(
       extremePose ? cfg.margin.facePose : cfg.margin.face,
       extremePose ? "face-pose" : "face",
     );
-    if (!best || (names && !names.has(best.name))) continue;
+    if (!best || (names && !names.has(best.name))) return { strong, weak };
 
     // R50의 경계 점수는 실제 작은 굿즈 얼굴과 다른 사람의 얼굴이 겹친다.
     // 이 구간의 확정 후보만 독립 학습된 모델로 확인해 운영 중 새 반례 등록을 요구하지 않는다.
@@ -246,7 +249,7 @@ async function recognizeFaces(
       const secondBest = matchGallery(secondEmbedding, verifierGallery, threshold, 0);
       if (!secondBest || secondBest.name !== best.name) {
         console.log(`[face-verifier] REJECT - name: ${best.name}, faceScore: ${best.score.toFixed(4)}, verifierScore: ${secondScore.toFixed(4)}, verifierBest: ${secondBest?.name ?? "none"}, threshold: ${threshold}`);
-        continue;
+        return { strong, weak };
       }
     }
 
@@ -260,7 +263,7 @@ async function recognizeFaces(
     if (extremePose) {
       // 등록기가 거르는 포즈다. 강한 증거가 있을 때 보고하되 갤러리 후보로 수집하지 않는다.
       strong.push(match);
-      continue;
+      return { strong, weak };
     }
     if (best.score >= cfg.similarityThreshold.face) {
       strong.push(match);
@@ -281,8 +284,9 @@ async function recognizeFaces(
         config: cfg.candidates,
       });
     } else weak.push(match);
-  }
-  return { strong, weak };
+    return { strong, weak };
+  }));
+  return { strong: results.flatMap(result => result.strong), weak: results.flatMap(result => result.weak) };
 }
 
 /**
@@ -307,12 +311,14 @@ async function recognizeCharacters(
   const registered = new Set(ccipGallery.map((g) => g.name));
   if (registered.size === 0) return { strong: [], weak: [] };
 
-  const strong: Match[] = [];
-  const weak: Match[] = [];
+
   // 캐릭터 영역이 없으면 이미지 전체를 하나의 영역으로 본다.
   const regions: (Box | null)[] = persons.length > 0 ? persons.map((p) => p.box) : [null];
 
-  for (const box of regions) {
+  const results = await parallelTasks(regions.map(box => async () => {
+    const strong: Match[] = [];
+    const weak: Match[] = [];
+
     checkCancellation();
     const buf = box ? await cropRegion(imageBuffer, box) : imageBuffer;
     const embedding = ccipGallery.length > 0 ? await extractCcipEmbedding(buf) : null;
@@ -320,7 +326,7 @@ async function recognizeCharacters(
       ? matchGallery(embedding, ccipGallery, cfg.similarityThreshold.character, cfg.margin.character, "character")
       : null;
     if (best && embedding) {
-      if (names && !names.has(best.name)) continue;
+      if (names && !names.has(best.name)) return { strong, weak };
       strong.push({
         name: best.name,
         score: +best.score.toFixed(4),
@@ -339,7 +345,7 @@ async function recognizeCharacters(
         source: "ccip",
         config: cfg.candidates,
       });
-      continue;
+      return { strong, weak };
     }
 
     // CCIP가 확정하지 못했을 때만 태거를 실행한다. 태거는 등록된 이름 중
@@ -352,7 +358,7 @@ async function recognizeCharacters(
         if (!registered.has(name)) continue;
         if (!tagged || c.prob > tagged.prob) tagged = { name, prob: c.prob };
       }
-      if (!tagged || (names && !names.has(tagged.name))) continue;
+      if (!tagged || (names && !names.has(tagged.name))) return { strong, weak };
 
       // 태거는 겹친 인물 크롭에도 높은 확률로 잘못된 이름을 낼 수 있다.
       // CCIP가 기각한 경우에는 신원을 확정하거나 후보 갤러리에 쓰지 않는다.
@@ -364,9 +370,9 @@ async function recognizeCharacters(
         source: "tagger",
       });
     }
-  }
-
-  return { strong, weak };
+    return { strong, weak };
+  }));
+  return { strong: results.flatMap(result => result.strong), weak: results.flatMap(result => result.weak) };
 }
 
 /**
@@ -390,14 +396,15 @@ async function recognizeCostumes(
   const gallery = getGallery("costume", "wdtag");
   if (gallery.length === 0 || persons.length === 0) return [];
 
-  const matches: Match[] = [];
-  for (const person of persons) {
+  const results = await parallelTasks(persons.map(person => async () => {
+    const matches: Match[] = [];
+
     checkCancellation();
     const heads = detectionsInside(person.box, animeFaces).map((f) => f.box);
     const region = await cropWithMask(imageBuffer, person.box, heads);
 
     const tagged = await runTagger(region, cfg.wdTagger.characterTagThreshold);
-    if (!tagged) continue;
+    if (!tagged) return matches;
 
     const anchorCompatibleGallery = gallery.map(entry => ({
       ...entry,
@@ -431,11 +438,16 @@ async function recognizeCostumes(
         config: cfg.candidates,
       });
     }
-  }
-  return matches;
+    return matches;
+  }));
+  return results.flat();
 }
 
-export async function analyzeImage(
+export function analyzeImage(imageBuffer: Buffer, searchLists: SearchList[], cfg: Config, targets?: AnalysisTargets): Promise<AnalyzeResult> {
+  return runImageTask(() => analyzeAdmittedImage(imageBuffer, searchLists, cfg, targets));
+}
+
+async function analyzeAdmittedImage(
   imageBuffer: Buffer,
   searchLists: SearchList[],
   cfg: Config,
@@ -447,23 +459,29 @@ export async function analyzeImage(
   const charactersEnabled = enabled("character");
   const costumesEnabled = enabled("costume");
 
-  const [ocr, realFaces, animeFaces, animePersons] = await parallelTasks([
+  // Each recognition branch waits only for the detections it consumes. Shared
+  // anime detections live inside the same cancellation scope as all consumers.
+  let realFaces: Detection[] = [], animeFaces: Detection[] = [], animePersons: Detection[] = [];
+  let persons: Promise<Detection[]> | undefined;
+  const detectPersons = () => persons ??= detectAnimePersons(imageBuffer).then(value => animePersons = value);
+  const [ocr, faces, characters, costumes] = await parallelTasks([
     () => performOCR(imageBuffer, searchLists, cfg.ocr),
-    async () => facesEnabled ? detectFaces(imageBuffer) : [],
-    async () => costumesEnabled ? detectAnimeFaces(imageBuffer) : [],
-    async () => charactersEnabled || costumesEnabled ? detectAnimePersons(imageBuffer) : [],
-  ]);
-
-  // Keep competitors within an enabled kind for margin checks, but never emit or
-  // collect candidates for names outside the request. Disabled kinds do no inference.
-  const [faces, characters, costumes] = await parallelTasks([
-    async () => facesEnabled
-      ? recognizeFaces(imageBuffer, realFaces, cfg, targets?.face) : { strong: [], weak: [] },
+    async () => {
+      if (!facesEnabled) return { strong: [], weak: [] };
+      realFaces = await detectFaces(imageBuffer);
+      return recognizeFaces(imageBuffer, realFaces, cfg, targets?.face);
+    },
     async () => charactersEnabled
-      ? recognizeCharacters(imageBuffer, animePersons, cfg, targets?.character) : { strong: [], weak: [] },
-    async () => costumesEnabled
-      ? recognizeCostumes(imageBuffer, animePersons, animeFaces, cfg, targets?.costume) : [],
-  ]);
+      ? recognizeCharacters(imageBuffer, await detectPersons(), cfg, targets?.character) : { strong: [], weak: [] },
+    async () => {
+      if (!costumesEnabled) return [];
+      const [detectedPersons, detectedFaces] = await parallelTasks([
+        detectPersons, () => detectAnimeFaces(imageBuffer),
+      ]);
+      animeFaces = detectedFaces;
+      return recognizeCostumes(imageBuffer, detectedPersons, animeFaces, cfg, targets?.costume);
+    },
+  ], 4);
 
   return {
     ocr,

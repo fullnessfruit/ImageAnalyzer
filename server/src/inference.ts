@@ -15,6 +15,7 @@ import sharp from "sharp";
 import fs from "fs";
 import path from "path";
 import { getModelPath, ModelName } from "./model-downloader";
+import { parallelTasks } from "./inference-scheduling";
 
 let arcfaceSession: ort.InferenceSession | null = null;
 let faceVerifierSession: ort.InferenceSession | null = null;
@@ -61,13 +62,16 @@ async function tryLoad(modelsDir: string, name: ModelName, label: string): Promi
 }
 
 export async function loadModels(modelsDir: string): Promise<void> {
-  faceDetSession = await tryLoad(modelsDir, "face-det", "face-det(SCRFD)");
-  arcfaceSession = await tryLoad(modelsDir, "arcface", "arcface");
-  faceVerifierSession = await tryLoad(modelsDir, "face-verifier", "face-verifier(glintr100)");
-  animeFaceDetSession = await tryLoad(modelsDir, "anime-face-det", "anime-face-det");
-  animePersonDetSession = await tryLoad(modelsDir, "anime-person-det", "anime-person-det");
-  ccipSession = await tryLoad(modelsDir, "ccip", "ccip");
-  wdTaggerSession = await tryLoad(modelsDir, "wd-tagger", "wd-tagger");
+  [faceDetSession, arcfaceSession, faceVerifierSession, animeFaceDetSession,
+    animePersonDetSession, ccipSession, wdTaggerSession] = await parallelTasks([
+    () => tryLoad(modelsDir, "face-det", "face-det(SCRFD)"),
+    () => tryLoad(modelsDir, "arcface", "arcface"),
+    () => tryLoad(modelsDir, "face-verifier", "face-verifier(glintr100)"),
+    () => tryLoad(modelsDir, "anime-face-det", "anime-face-det"),
+    () => tryLoad(modelsDir, "anime-person-det", "anime-person-det"),
+    () => tryLoad(modelsDir, "ccip", "ccip"),
+    () => tryLoad(modelsDir, "wd-tagger", "wd-tagger"),
+  ]);
 
   if (ccipSession) {
     const dims = (ccipSession.inputMetadata as any)?.[ccipSession.inputNames[0]]?.shape;
@@ -512,9 +516,9 @@ export async function extractFaceEmbedding(aligned: Buffer): Promise<Float32Arra
   if (!arcfaceSession) return null;
 
   const name = arcfaceSession.inputNames[0];
-  const [r1, r2] = await Promise.all([
-    arcfaceSession.run({ [name]: faceTensor(aligned, false) }),
-    arcfaceSession.run({ [name]: faceTensor(aligned, true) }),
+  const [r1, r2] = await parallelTasks([
+    () => arcfaceSession!.run({ [name]: faceTensor(aligned, false) }),
+    () => arcfaceSession!.run({ [name]: faceTensor(aligned, true) }),
   ]);
 
   const e1 = r1[arcfaceSession.outputNames[0]].data as Float32Array;

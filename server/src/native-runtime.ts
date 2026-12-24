@@ -89,8 +89,8 @@ export class InferenceSession {
     const runtime=path.join(dir,"bin","napi-v6",process.platform,process.arch,lib);
     const prepared=opts.optimizedModelFilePath;
     if (!!prepared !== (opts.graphOptimizationLevel==="disabled")) throw new Error("Invalid graph export options");
-    const model=await native.load(runtime,path.resolve(file),prepared?path.resolve(prepared):"",
-      opts.intraOpNumThreads ?? inferenceProfile.threads, opts.logSeverityLevel ?? 2, powerSaveEnabled).result;
+    const model=await inferenceQueue.run({}, () => native.load(runtime,path.resolve(file),prepared?path.resolve(prepared):"",
+      opts.intraOpNumThreads ?? inferenceProfile.threads, opts.logSeverityLevel ?? 2, powerSaveEnabled).result, jobSignal());
     return new InferenceSession(model);
   }
   async run(inputs:Record<string,Tensor>) {

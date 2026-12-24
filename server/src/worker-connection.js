@@ -79,6 +79,11 @@ class WorkerConnection {
     this.ready=false;
     this.resume=null;
   }
+  takeWorkHint() {
+    const ready=this.ready;
+    this.ready=false;
+    return ready;
+  }
   async request(path,init={}) {
     const {status,text}=await this.socket.request(init.method||'GET',path,init.body||'',false,path==='/queue/sync'?75000:60000);
     if(status<200||status>=300)throw Object.assign(new Error('Broker '+status+' '+text.slice(0,200)),{status});

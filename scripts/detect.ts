@@ -6,6 +6,7 @@
  */
 
 import path from "path";
+import { parallelTasks } from "../server/src/inference-scheduling";
 import fs from "fs";
 import sharp from "sharp";
 import { loadModels, detectFaces, detectAnimeFaces, detectAnimePersons } from "../server/src/inference";
@@ -24,10 +25,10 @@ async function main() {
   const meta = await sharp(buf).metadata();
   console.log(`image: ${meta.width}x${meta.height}`);
 
-  const [real, animeFace, animePerson] = await Promise.all([
-    detectFaces(buf),
-    detectAnimeFaces(buf),
-    detectAnimePersons(buf),
+  const [real, animeFace, animePerson] = await parallelTasks([
+    () => detectFaces(buf),
+    () => detectAnimeFaces(buf),
+    () => detectAnimePersons(buf),
   ]);
 
   const show = (label: string, dets: typeof real) => {

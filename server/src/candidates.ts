@@ -22,6 +22,10 @@ import {
   l2normalize,
 } from "./db";
 import { cosineSimilarity } from "./matching";
+import { SerialWork } from "./serial-work";
+import { checkCancellation } from "./job-cancellation";
+
+const saves = new SerialWork();
 
 export interface CandidateConfig {
   enabled: boolean;
@@ -56,22 +60,32 @@ export async function collectCandidate(opts: {
   const { dataDir, kind, space, name, embedding, crop, score, source, config } = opts;
   if (!config.enabled) return;
 
-  if (countCandidates(kind, name) >= config.maxPerName) return;
+  return saves.run(JSON.stringify([path.resolve(dataDir), kind, name]), async () => {
+    checkCancellation();
 
-  const normalized = l2normalize(embedding);
-  for (const existing of getCandidateVectors(kind, name)) {
-    if (cosineSimilarity(normalized, existing) >= config.dedupThreshold) return;
-  }
+    if (countCandidates(kind, name) >= config.maxPerName) return;
 
-  const dir = path.join(dataDir, CANDIDATES_DIR, kind, safeName(name));
-  fs.mkdirSync(dir, { recursive: true });
+    const normalized = l2normalize(embedding);
+    for (const existing of getCandidateVectors(kind, name)) {
+      if (cosineSimilarity(normalized, existing) >= config.dedupThreshold) return;
+    }
 
-  const hash = crypto.createHash("sha1").update(crop).digest("hex").slice(0, 12);
-  const file = path.join(dir, `${score.toFixed(3)}-${hash}.jpg`);
-  if (fs.existsSync(file)) return;
+    const dir = path.join(dataDir, CANDIDATES_DIR, kind, safeName(name));
+    fs.mkdirSync(dir, { recursive: true });
 
-  await sharp(crop).jpeg({ quality: 92 }).toFile(file);
-  insertCandidate(kind, space, name, path.relative(dataDir, file).replace(/\\/g, "/"), embedding, score, source);
+    const hash = crypto.createHash("sha1").update(crop).digest("hex").slice(0, 12);
+    const file = path.join(dir, `${score.toFixed(3)}-${hash}.jpg`);
+    if (fs.existsSync(file)) return;
 
-  console.log(`Candidate saved - kind: ${kind}, name: ${name}, score: ${score.toFixed(4)}, file: ${path.basename(file)}, source: ${source}`);
+    try {
+      await sharp(crop).jpeg({ quality: 92 }).toFile(file);
+      checkCancellation();
+      insertCandidate(kind, space, name, path.relative(dataDir, file).replace(/\\/g, "/"), embedding, score, source);
+    } catch (error) {
+      fs.rmSync(file, { force: true });
+      throw error;
+    }
+
+    console.log(`Candidate saved - kind: ${kind}, name: ${name}, score: ${score.toFixed(4)}, file: ${path.basename(file)}, source: ${source}`);
+  });
 }

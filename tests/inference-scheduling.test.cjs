@@ -18,18 +18,32 @@ test('hardware, the native work pool and an explicit override bound the controll
   assert.throws(() => executionProfile(24, 64 * GiB, '0'), /IMAGEANALYZER_PARALLELISM/);
 });
 
-test('same-session calls serialize while other models use the remaining budget', async () => {
+test('same-session CPU calls overlap within the shared budget', async () => {
   const queue = new InferenceQueue(() => 2);
   const model = {};
   const release = deferred();
   const started = [];
   const a = queue.run(model, async () => { started.push('a'); await release.promise; return 'a'; });
-  const b = queue.run(model, async () => { started.push('b'); return 'b'; });
+  const b = queue.run(model, async () => { started.push('b'); await release.promise; return 'b'; });
   const c = queue.run({}, async () => { started.push('c'); return 'c'; });
   await turn();
-  assert.deepEqual(started, ['a', 'c']);
+  assert.deepEqual(started, ['a', 'b']);
+  assert.equal(queue.activeCount, 2);
   release.resolve();
   assert.deepEqual(await Promise.all([a, b, c]), ['a', 'b', 'c']);
+});
+
+test('admission preserves the callers cancellation scope when another job drains the queue', async () => {
+  const {withCancellationSignal} = require('../server/dist/job-cancellation');
+  let limit = 0;
+  const queue = new InferenceQueue(() => limit);
+  const a = new AbortController(), b = new AbortController();
+  const first = withCancellationSignal(a.signal, () => queue.run({}, async () => jobSignal()));
+  const unscoped = queue.run({}, async () => jobSignal());
+  limit = 2;
+  await withCancellationSignal(b.signal, async () => queue.refresh());
+  assert.equal(await first, a.signal);
+  assert.equal(await unscoped, undefined);
 });
 
 test('a queued cancellation never starts inference or blocks later jobs', async () => {

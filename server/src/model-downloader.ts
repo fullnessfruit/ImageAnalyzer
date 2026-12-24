@@ -12,6 +12,9 @@ import path from "path";
 import https from "https";
 import http from "http";
 import crypto from "crypto";
+import { pipeline } from "node:stream/promises";
+import { parallelTasks } from "./inference-scheduling";
+import { checkCancellation, jobSignal } from "./job-cancellation";
 
 interface ModelInfo {
   url: string;
@@ -109,85 +112,44 @@ export type ModelName = keyof typeof MODELS;
 
 const MAX_REDIRECTS = 10;
 
-function fetchToFile(url: string, dest: string, redirectsLeft: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const client = url.startsWith("https:") ? https : http;
-    const request = client.get(url, { headers: { "User-Agent": "ImageAnalyzer/1.0" } }, (response) => {
-      const status = response.statusCode ?? 0;
-
-      if (status >= 300 && status < 400 && status !== 304) {
-        const location = response.headers.location;
-        response.resume(); // 소켓 재사용을 위해 본문 폐기
-        if (!location) {
-          reject(new Error(`HTTP ${status} without Location header: ${url}`));
-          return;
-        }
-        if (redirectsLeft <= 0) {
-          reject(new Error(`Too many redirects: ${url}`));
-          return;
-        }
-        // HF는 307에 상대경로를 준다. 기준 URL에 상대 해석해야 한다.
-        const next = new URL(location, url).toString();
-        fetchToFile(next, dest, redirectsLeft - 1).then(resolve).catch(reject);
-        return;
-      }
-
-      if (status !== 200) {
-        response.resume();
-        reject(new Error(`HTTP ${status}: ${url}`));
-        return;
-      }
-
-      // 200 확정 후에만 핸들을 연다.
-      const tmp = `${dest}.part`;
-      const file = fs.createWriteStream(tmp);
-      const totalBytes = parseInt(response.headers["content-length"] || "0", 10);
-      let downloaded = 0;
-      let lastPct = -1;
-
-      response.on("data", (chunk: Buffer) => {
-        downloaded += chunk.length;
-        if (totalBytes > 0) {
-          const pct = Math.floor((downloaded / totalBytes) * 100);
-          if (pct !== lastPct) {
-            lastPct = pct;
-            process.stdout.write(`\r  ${path.basename(dest)}: ${pct}%`);
-          }
-        }
-      });
-
-      response.on("error", (err) => {
-        file.destroy();
-        fs.rmSync(tmp, { force: true });
-        reject(err);
-      });
-
-      response.pipe(file);
-
-      file.on("error", (err) => {
-        file.destroy();
-        fs.rmSync(tmp, { force: true });
-        reject(err);
-      });
-
-      // rename은 close 완료 후에만 안전하다.
-      file.on("close", () => {
-        if (totalBytes > 0 && downloaded !== totalBytes) {
-          fs.rmSync(tmp, { force: true });
-          reject(new Error(`Incomplete download (${downloaded}/${totalBytes}): ${url}`));
-          return;
-        }
-        fs.renameSync(tmp, dest);
-        process.stdout.write(`\r  ${path.basename(dest)}: ${(downloaded / 1048576).toFixed(1)} MB\n`);
-        resolve();
-      });
-    });
-
+async function fetchToFile(url: string, dest: string, redirectsLeft: number): Promise<void> {
+  checkCancellation();
+  const client = url.startsWith("https:") ? https : http;
+  const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+    const request = client.get(url, { signal: jobSignal(), headers: { "User-Agent": "ImageAnalyzer/1.0" } }, resolve);
     request.on("error", reject);
-    request.setTimeout(120000, () => {
-      request.destroy(new Error(`Timeout: ${url}`));
-    });
+    request.setTimeout(120000, () => request.destroy(new Error(`Timeout: ${url}`)));
   });
+  const status = response.statusCode ?? 0;
+  if (status >= 300 && status < 400 && status !== 304) {
+    const location = response.headers.location;
+    response.resume();
+    if (!location) throw new Error(`HTTP ${status} without Location header: ${url}`);
+    if (redirectsLeft <= 0) throw new Error(`Too many redirects: ${url}`);
+    return fetchToFile(new URL(location, url).toString(), dest, redirectsLeft - 1);
+  }
+  if (status !== 200) {
+    response.resume();
+    throw new Error(`HTTP ${status}: ${url}`);
+  }
+  const tmp = dest + "." + crypto.randomUUID() + ".part";
+  const totalBytes = Number(response.headers["content-length"] || 0);
+  let downloaded = 0, lastPct = -1;
+  response.on("data", (chunk: Buffer) => {
+    downloaded += chunk.length;
+    const pct = totalBytes > 0 ? Math.floor(downloaded / totalBytes * 10) * 10 : -1;
+    if (pct > lastPct) {
+      lastPct = pct;
+      console.log(`Model download - file: ${path.basename(dest)}, percent: ${pct}`);
+    }
+  });
+  try {
+    await pipeline(response, fs.createWriteStream(tmp, { flags: "wx" }), { signal: jobSignal() });
+    checkCancellation();
+    if (totalBytes > 0 && downloaded !== totalBytes) throw new Error(`Incomplete download (${downloaded}/${totalBytes}): ${url}`);
+    await fs.promises.rename(tmp, dest);
+    console.log(`Model downloaded - file: ${path.basename(dest)}, MiB: ${(downloaded / 1048576).toFixed(1)}`);
+  } finally { await fs.promises.rm(tmp, { force: true }); }
 }
 
 /** OCR 판정에만 필요한 모델. OCR 전용 기동에서 받고 로드하는 대상이 이것뿐이다. */
@@ -219,10 +181,10 @@ export async function ensureModelsDownloaded(modelsDir: string, ocrOnly = false)
     : (Object.entries(MODELS) as [string, ModelInfo][]);
 
   const failed: string[] = [];
-  for (const [name, info] of wanted) {
+  await parallelTasks(wanted.map(([name, info]) => async () => {
     const dest = path.join(modelsDir, info.filename);
     if (fs.existsSync(dest) && fs.statSync(dest).size > 0) {
-      if (!info.sha256 || await fileSha256(dest) === info.sha256) continue;
+      if (!info.sha256 || await fileSha256(dest) === info.sha256) return;
       console.warn(`Model checksum mismatch - name: ${name}, path: ${dest} (다시 다운로드)`);
       fs.rmSync(dest);
     }
@@ -238,7 +200,7 @@ export async function ensureModelsDownloaded(modelsDir: string, ocrOnly = false)
       failed.push(name);
       console.error(`Download failed - model: ${name}, url: ${info.url}, error: ${err.message}`);
     }
-  }
+  }));
 
   if (failed.length > 0) {
     console.error(`Model download incomplete - failed: ${failed.join(", ")} (해당 기능이 비활성화된다)`);

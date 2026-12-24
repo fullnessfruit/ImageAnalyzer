@@ -12,9 +12,10 @@ import nodeCrypto from "crypto";
 import { pathToFileURL } from "url";
 import { initDB } from "../server/src/db";
 import { ensureModelsDownloaded } from "../server/src/model-downloader";
-import { initOCR, parseSearchLists } from "../server/src/ocr";
-import { loadModels } from "../server/src/inference";
-import { analyzeImage, prepareFaceVerifier } from "../server/src/analyze";
+import { parseSearchLists } from "../server/src/ocr";
+import { loadAnalysisModels } from "../server/src/analysis-init";
+import { parallelTasks, runImageTask } from "../server/src/inference-scheduling";
+import { analyzeImage } from "../server/src/analyze";
 import { loadConfig } from "../server/src/config";
 import { appendAnalysisLog, logInferenceResources } from "../server/src/analysis-log";
 
@@ -37,17 +38,14 @@ async function main() {
 
   await ensureModelsDownloaded(path.join(PROJECT_ROOT, "models"));
   initDB(path.join(PROJECT_ROOT, "db"));
-  await loadModels(path.join(PROJECT_ROOT, "models"));
-  await prepareFaceVerifier();
-  await initOCR(path.join(PROJECT_ROOT, "models"));
+  await loadAnalysisModels(path.join(PROJECT_ROOT, "models"), true);
 
   const ssPath = path.join(PROJECT_ROOT, "searchStrings.tsv");
   const searchLists = fs.existsSync(ssPath) ? parseSearchLists(fs.readFileSync(ssPath, "utf-8")) : [];
   const cfg = loadConfig();
 
-  for (const file of files) {
-    console.log(`\n${"=".repeat(70)}\n${path.basename(file)}\n${"=".repeat(70)}`);
-    const image = fs.readFileSync(file);
+  const results = await parallelTasks(files.map(file => () => runImageTask(async () => {
+    const image = await fs.promises.readFile(file);
     const imageRef = {
       mode: "cli" as const,
       requestId: nodeCrypto.randomUUID(),
@@ -68,6 +66,11 @@ async function main() {
     }
     appendAnalysisLog({ event: "image_result", ...imageRef, status: "analyzed", result });
 
+    return result;
+  })));
+
+  for (const [index, result] of results.entries()) {
+    console.log(`\n${"=".repeat(70)}\n${path.basename(files[index])}\n${"=".repeat(70)}`);
     if (asJson) {
       console.log(JSON.stringify(result, null, 2));
       continue;
